@@ -1,0 +1,81 @@
+//! 随机数：读 `/dev/urandom`。用于 `request_key`、抖动延迟与会话令牌。
+//!
+//! 读不到时退化为基于时间的弱随机（仅影响风控伪装，不影响正确性）。
+
+use std::fs::File;
+use std::io::Read;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// 4 个随机字节；失败返回基于时间的值。
+#[unconfined]
+pub fn random_u32() -> u32 {
+    let mut buf = [0u8; 4];
+    match File::open("/dev/urandom") {
+        Ok(mut f) => {
+            if f.read_exact(&mut buf).is_ok() {
+                return (u32::from(buf[0]) << 24)
+                    | (u32::from(buf[1]) << 16)
+                    | (u32::from(buf[2]) << 8)
+                    | u32::from(buf[3]);
+            }
+            time_based()
+        }
+        Err(_) => time_based(),
+    }
+}
+
+/// `n` 个随机字节；失败时以时间值填充。
+#[unconfined]
+pub fn random_bytes(n: usize) -> Vec<u8> {
+    let mut out = vec![0u8; n];
+    match File::open("/dev/urandom") {
+        Ok(mut f) => {
+            if f.read_exact(&mut out).is_ok() {
+                return out;
+            }
+        }
+        Err(_) => {}
+    }
+    let mut x = time_based();
+    let mut i = 0usize;
+    while i < n {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        out[i] = x.to_be_bytes()[0];
+        i += 1;
+    }
+    out
+}
+
+/// `[a, b]`（含）内的随机整数。
+#[unconfined]
+pub fn random_in_range(a: i64, b: i64) -> i64 {
+    if b <= a {
+        return a;
+    }
+    let span = u64::try_from(b.wrapping_sub(a).wrapping_add(1)).unwrap();
+    if span == 0 {
+        return a;
+    }
+    let r = u64::from(random_u32()) % span;
+    a.wrapping_add(i64::try_from(r).unwrap())
+}
+
+/// 本地时钟：Unix 秒（1970 起）。时钟早于 1970 时为负值。
+#[unconfined]
+pub fn now_unix() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).unwrap(),
+        Err(e) => 0i64.wrapping_sub(i64::try_from(e.duration().as_secs()).unwrap()),
+    }
+}
+
+#[unconfined]
+fn time_based() -> u32 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let nb = now_unix().to_le_bytes();
+    let low = u32::from_le_bytes([nb[0], nb[1], nb[2], nb[3]]);
+    nanos ^ low.wrapping_mul(2_654_435_761)
+}

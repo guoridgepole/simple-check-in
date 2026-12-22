@@ -1,0 +1,151 @@
+//! 签到时间规则与下一次执行时刻 `next_run`。
+//!
+//! `next_run` 是本项目最值得加契约的纯函数：返回值严格大于 `now`，且满足规则定义的发生时刻
+//! （规则时区的本地 HH:MM，weekly 时须是允许的星期）；规则非法返回 `None`。
+
+use crate::time;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Mode {
+    Daily,
+    Weekly,
+}
+
+pub const WEEKDAY_NAMES: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Drop)]
+pub struct Rule {
+    pub mode: Mode,
+    pub time_h: i64,
+    pub time_m: i64,
+    /// 0 = 周日 … 6 = 周六；仅 weekly 使用。
+    pub weekdays: [bool; 7],
+    pub tz_offset_minutes: i32,
+    /// 到点后随机延迟 0..N 分钟。
+    pub jitter_minutes: i64,
+    pub retry_max_attempts: i64,
+    pub retry_backoff_minutes: Vec<i64>,
+    /// 多账号之间的随机间隔 [a, b] 秒。
+    pub stagger_seconds: (i64, i64),
+    /// 服务重启后错过当日时间则补跑一次。
+    pub catch_up: bool,
+}
+
+impl Rule {
+    #[never_panics]
+    pub fn daily_default() -> Rule {
+        Rule {
+            mode: Mode::Daily,
+            time_h: 9,
+            time_m: 10,
+            weekdays: [true; 7],
+            tz_offset_minutes: 480,
+            jitter_minutes: 20,
+            retry_max_attempts: 3,
+            retry_backoff_minutes: vec![5, 15, 30],
+            stagger_seconds: (10, 30),
+            catch_up: true,
+        }
+    }
+}
+
+/// 字段合法性；错误信息可直接展示。
+#[never_panics]
+pub fn validate(rule: &Rule) -> Result<(), String> {
+    if rule.time_h < 0 || rule.time_h > 23 || rule.time_m < 0 || rule.time_m > 59 {
+        return Err("时间须为 HH:MM（00:00–23:59）".to_string());
+    }
+    if rule.tz_offset_minutes < -720 || rule.tz_offset_minutes > 840 {
+        return Err("时区偏移须在 -720..840 分钟之间".to_string());
+    }
+    if rule.jitter_minutes < 0 || rule.jitter_minutes > 180 {
+        return Err("随机延迟须在 0..180 分钟之间".to_string());
+    }
+    if rule.retry_max_attempts < 1 || rule.retry_max_attempts > 6 {
+        return Err("重试次数须在 1..6 之间".to_string());
+    }
+    if rule.retry_backoff_minutes.len() > 6 {
+        return Err("重试间隔最多 6 个".to_string());
+    }
+    let mut i = 0usize;
+    while i < rule.retry_backoff_minutes.len() {
+        let v = rule.retry_backoff_minutes[i];
+        if v < 1 || v > 1440 {
+            return Err("重试间隔须在 1..1440 分钟之间".to_string());
+        }
+        i += 1;
+    }
+    let (a, b) = rule.stagger_seconds;
+    if a < 0 || b < a || b > 3600 {
+        return Err("账号间隔须满足 0 ≤ a ≤ b ≤ 3600 秒".to_string());
+    }
+    if let Mode::Weekly = rule.mode {
+        let mut any = false;
+        let mut w = 0usize;
+        while w < 7 {
+            if rule.weekdays[w] {
+                any = true;
+            }
+            w += 1;
+        }
+        if !any {
+            return Err("每周模式至少选择一天".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// 下一次执行时刻（Unix 秒，不含随机延迟）；严格大于 `now`。
+#[never_panics]
+pub fn next_run(rule: &Rule, now_unix: i64) -> Option<i64>
+    ensures { (t : ℤ) → result ≡ Some t → now_unix <ℤ t }
+{
+    if validate(rule).is_err() {
+        return None;
+    }
+    let local = time::to_local(now_unix, rule.tz_offset_minutes);
+    let target = rule.time_h.wrapping_mul(3600).wrapping_add(rule.time_m.wrapping_mul(60));
+    let mut k: i64 = 0;
+    while k <= 7 {
+        let day = local.days.wrapping_add(k);
+        let wd = usize::try_from(time::weekday(day)).unwrap_or(7);
+        let allowed = match rule.mode {
+            Mode::Daily => true,
+            Mode::Weekly => rule.weekdays.get(wd).copied().unwrap_or(false),
+        };
+        if allowed && !(k == 0 && target <= local.secs_of_day) {
+            let (y, m, d) = time::civil_from_days(day);
+            let candidate = time::from_local(y, m, d, rule.time_h, rule.time_m, 0, rule.tz_offset_minutes);
+            if candidate > now_unix {
+                return Some(candidate);
+            }
+        }
+        k = k.wrapping_add(1);
+    }
+    None
+}
+
+/// 连续 `count` 次执行时刻。
+#[never_panics]
+pub fn next_runs(rule: &Rule, now_unix: i64, count: usize) -> Vec<i64> {
+    let mut out = Vec::new();
+    let mut cursor = now_unix;
+    let mut i = 0usize;
+    while i < count {
+        match next_run(rule, cursor) {
+            Some(t) => {
+                out.push(t);
+                cursor = t;
+            }
+            None => break,
+        }
+        i += 1;
+    }
+    out
+}
+
+/// 随机延迟范围（秒）：[0, jitter_minutes * 60]。
+#[never_panics]
+pub fn jitter_range_seconds(rule: &Rule) -> (i64, i64) {
+    (0, rule.jitter_minutes.wrapping_mul(60))
+}

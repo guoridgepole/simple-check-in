@@ -1,0 +1,252 @@
+//! 一次账号运行的执行流程（状态机）。
+//!
+//! 只负责"按顺序调用接口、记录步骤、给结论"；节奏等待可关闭（测试/手动）；网络错误的重试由调度器决定。
+
+use crate::http::client::HttpError;
+use crate::smzdm::api::{ApiClient, ApiCall, Credentials};
+use crate::smzdm::model;
+use crate::store::{RunRecord, STATE_FAILED, STATE_NEEDS_RELOGIN, STATE_PARTIAL, STATE_SUCCESS, Step};
+use crate::util::rand;
+
+/// 节奏控制：`fast=true` 跳过人类节奏等待（测试、手动触发时也建议保留等待）。
+#[derive(Debug, Clone, Copy, Drop)]
+pub struct Pace {
+    pub fast: bool,
+}
+
+impl Pace {
+    #[unconfined]
+    fn wait(&self, min_secs: i64, max_secs: i64) {
+        if self.fast {
+            return;
+        }
+        let secs = rand::random_in_range(min_secs, max_secs);
+        std::thread::sleep(std::time::Duration::from_secs(u64::try_from(secs).unwrap()));
+        if rand::random_u32() % 100 < 5 {
+            let extra = rand::random_in_range(15, 45);
+            std::thread::sleep(std::time::Duration::from_secs(u64::try_from(extra).unwrap()));
+        }
+    }
+}
+
+/// 执行结果与调度器需要的信息。
+#[derive(Drop)]
+pub struct Outcome {
+    pub record: RunRecord,
+    /// 失败是否由网络/代理错误引起（可重试）。
+    pub network_error: bool,
+}
+
+/// `run_id` 由调用方生成，以便运行前就能以同一 id 登记 "running" 记录。
+#[unconfined]
+pub fn execute(
+    creds: &Credentials,
+    account_id: &str,
+    account_name: &str,
+    kind: &str,
+    trigger: &str,
+    api: &ApiClient,
+    pace: Pace,
+    tz_offset_minutes: i32,
+    run_id: &str,
+) -> Outcome {
+    let started = rand::now_unix();
+    let date = crate::time::format_date(crate::time::to_local(started, tz_offset_minutes).days);
+    let mut record = RunRecord::new(run_id, account_id, account_name, kind, trigger, &date, started);
+    let mut network_error = false;
+
+    // 服务器时间：优先值得买 Date 头；取不到用本地时钟。
+    let server_now = api.server_time().unwrap_or(started);
+    let server_ms = server_now.wrapping_mul(1000);
+    let now_fn = rand::now_unix;
+
+    // 步骤 1：签到卡片
+    let t0 = now_fn();
+    let card = match api.show_view(&creds.cookie_android, server_ms, now_fn()) {
+        Ok(c) => {
+            let ok = c.is_success();
+            record.steps.push(step("show_view", t0, now_fn(), &c, if ok { "" } else { "查询签到卡片失败" }));
+            if ok {
+                Some(c)
+            } else {
+                let msg = model::error_msg(c.json.as_ref().unwrap_or(&crate::json::Json::Null));
+                let code = c.error_code().map(|x| x.to_string()).unwrap_or_default();
+                if msg.contains("登录") || msg.contains("login") {
+                    finish(&mut record, STATE_NEEDS_RELOGIN, &format!("登录态失效（{} {}），请重新抓取 Cookie", code, msg));
+                } else {
+                    finish(&mut record, STATE_FAILED, &format!("查询签到卡片失败：{} {}", code, msg));
+                }
+                None
+            }
+        }
+        Err(e) => {
+            record.steps.push(step_err("show_view", t0, now_fn(), &e));
+            network_error = true;
+            finish(&mut record, STATE_FAILED, &format!("网络错误（查询签到卡片）：{}", e));
+            None
+        }
+    };
+    if card.is_none() {
+        return Outcome { record, network_error };
+    }
+    let card = card.unwrap();
+    pace.wait(3, 10);
+
+    // 步骤 2：签到
+    let t1 = now_fn();
+    let checkin = api.checkin(&creds.cookie_android, &creds.sk, &creds.token, server_ms, now_fn());
+    match checkin {
+        Ok(c) => {
+            if c.is_success() {
+                if let Some(r) = c.json.as_ref().and_then(model::checkin_result) {
+                    record.daily_num = Some(r.daily_num);
+                    record.cgold = Some(r.cgold);
+                    record.silver = Some(r.silver);
+                }
+                let already = c.json.as_ref().map(model::is_signed_today).unwrap_or(false)
+                    || model::error_msg(c.json.as_ref().unwrap_or(&crate::json::Json::Null)).contains("已签到");
+                record.steps.push(step("checkin", t1, now_fn(), &c, if already { "今日已签到" } else { "" }));
+            } else {
+                let msg = model::error_msg(c.json.as_ref().unwrap_or(&crate::json::Json::Null));
+                let code = c.error_code().map(|x| x.to_string()).unwrap_or_default();
+                if msg.contains("已签到") || msg.contains("已经签到") {
+                    // 当天重复执行：服务端告知已签到，按成功处理。
+                    record.steps.push(step("checkin", t1, now_fn(), &c, "今日已签到"));
+                    let mut parts: Vec<String> = vec!["今日已签到".to_string()];
+                    if let Some(d) = c.json.as_ref().and_then(model::card_checkin_days) {
+                        parts.push(format!("连续 {} 天", d));
+                    }
+                    finish(&mut record, STATE_SUCCESS, &parts.join("，"));
+                    return Outcome { record, network_error };
+                }
+                record.steps.push(step("checkin", t1, now_fn(), &c, &format!("签到被拒绝：{} {}", code, msg)));
+                let text = format!("签到失败：{} {}", code, msg);
+                if msg.contains("登录") {
+                    finish(&mut record, STATE_NEEDS_RELOGIN, &text);
+                } else {
+                    finish(&mut record, STATE_FAILED, &text);
+                }
+                return Outcome { record, network_error };
+            }
+        }
+        Err(e) => {
+            record.steps.push(step_err("checkin", t1, now_fn(), &e));
+            network_error = true;
+            finish(&mut record, STATE_FAILED, &format!("网络错误（签到）：{}", e));
+            return Outcome { record, network_error };
+        }
+    }
+    pace.wait(3, 10);
+
+    // 步骤 3：当日奖励
+    let mut partial = false;
+    let mut summary_parts: Vec<String> = Vec::new();
+    let already = record.steps.iter().any(|s| s.name == "checkin" && s.message == "今日已签到");
+    if let Some(d) = record.daily_num {
+        summary_parts.push(if already { format!("今日已签到，连续 {} 天", d) } else { format!("签到成功 {} 天", d) });
+    } else if already {
+        summary_parts.push("今日已签到".to_string());
+    }
+    if let Some(g) = record.cgold { summary_parts.push(format!("金币 {}", g)); }
+    if let Some(s) = record.silver { summary_parts.push(format!("碎银 {}", s)); }
+    let t2 = now_fn();
+    match api.all_reward(&creds.cookie_android, server_ms, now_fn()) {
+        Ok(c) => {
+            let code = c.error_code();
+            if c.is_success() {
+                if let Some(text) = c.json.as_ref().and_then(model::reward_summary) {
+                    summary_parts.push(text.clone());
+                    record.steps.push(step("all_reward", t2, now_fn(), &c, ""));
+                } else {
+                    record.steps.push(step("all_reward", t2, now_fn(), &c, "无可读奖励"));
+                }
+            } else if code == Some(4) {
+                record.steps.push(Step { name: "all_reward".to_string(), started_at: t2, finished_at: now_fn(), state: "skipped".to_string(), http_status: i64::from(c.status), error_code: Some("4".to_string()), message: "今日没有可领奖励".to_string() });
+            } else {
+                partial = true;
+                let msg = model::error_msg(c.json.as_ref().unwrap_or(&crate::json::Json::Null));
+                record.steps.push(step("all_reward", t2, now_fn(), &c, &format!("查询奖励失败：{} {}", code.map(|x| x.to_string()).unwrap_or_default(), msg)));
+            }
+        }
+        Err(e) => {
+            partial = true;
+            record.steps.push(step_err("all_reward", t2, now_fn(), &e));
+        }
+    }
+
+    // 步骤 4：连签额外奖励（卡片显示有才领）
+    if card.json.as_ref().map(model::continue_reward_shown).unwrap_or(false) {
+        pace.wait(5, 10);
+        let t3 = now_fn();
+        match api.extra_reward(&creds.cookie_android, server_ms, now_fn()) {
+            Ok(c) => {
+                if c.is_success() {
+                    let text = c.json.as_ref().and_then(model::extra_reward_summary).unwrap_or_else(|| "额外奖励已领取".to_string());
+                    summary_parts.push(text);
+                    record.steps.push(step("extra_reward", t3, now_fn(), &c, ""));
+                } else {
+                    partial = true;
+                    record.steps.push(step("extra_reward", t3, now_fn(), &c, "领取额外奖励失败"));
+                }
+            }
+            Err(e) => {
+                partial = true;
+                record.steps.push(step_err("extra_reward", t3, now_fn(), &e));
+            }
+        }
+    }
+
+    // 步骤 5：会员信息（可选）
+    pace.wait(3, 10);
+    let t4 = now_fn();
+    match api.vip(&creds.cookie_android, &creds.token, server_ms, now_fn()) {
+        Ok(c) => {
+            if let Some(v) = c.json.as_ref().and_then(model::vip_info) {
+                summary_parts.push(format!("值会员 {} 级，经验 {}", v.exp_level, v.exp_current));
+                record.steps.push(step("vip", t4, now_fn(), &c, ""));
+            } else {
+                record.steps.push(step("vip", t4, now_fn(), &c, "未取到会员信息"));
+            }
+        }
+        Err(_) => {
+            record.steps.push(Step { name: "vip".to_string(), started_at: t4, finished_at: now_fn(), state: "skipped".to_string(), http_status: 0, error_code: None, message: "网络错误，跳过".to_string() });
+        }
+    }
+
+    finish(&mut record, if partial { STATE_PARTIAL } else { STATE_SUCCESS }, &summary_parts.join("，"));
+    Outcome { record, network_error }
+}
+
+#[unconfined]
+fn step(name: &str, started: i64, finished: i64, call: &ApiCall, message: &str) -> Step {
+    let ok = call.is_success();
+    Step {
+        name: name.to_string(),
+        started_at: started,
+        finished_at: finished,
+        state: if ok { "success".to_string() } else { "failed".to_string() },
+        http_status: i64::from(call.status),
+        error_code: call.error_code().map(|c| c.to_string()),
+        message: message.to_string(),
+    }
+}
+
+#[unconfined]
+fn step_err(name: &str, started: i64, finished: i64, e: &HttpError) -> Step {
+    Step {
+        name: name.to_string(),
+        started_at: started,
+        finished_at: finished,
+        state: "failed".to_string(),
+        http_status: 0,
+        error_code: None,
+        message: e.to_string(),
+    }
+}
+
+#[unconfined]
+fn finish(record: &mut RunRecord, state: &str, summary: &str) {
+    record.state = state.to_string();
+    record.summary = summary.to_string();
+    record.finished_at = rand::now_unix();
+}

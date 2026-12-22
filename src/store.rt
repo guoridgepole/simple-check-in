@@ -1,0 +1,249 @@
+//! 运行记录：内存中的最近 N 条 + 追加写 `runs.jsonl`（每行一个 JSON），重启时回读最后 N 条。
+
+use crate::json::{self, Json};
+
+pub const STATE_OK: &str = "success";
+pub const STATE_SUCCESS: &str = "success";
+pub const STATE_PARTIAL: &str = "partial";
+pub const STATE_FAILED: &str = "failed";
+pub const STATE_NEEDS_RELOGIN: &str = "needs_relogin";
+pub const STATE_RUNNING: &str = "running";
+
+#[derive(Debug, Clone, PartialEq, Eq, Drop)]
+pub struct Step {
+    pub name: String,
+    pub started_at: i64,
+    pub finished_at: i64,
+    /// success | failed | skipped
+    pub state: String,
+    pub http_status: i64,
+    pub error_code: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Drop)]
+pub struct RunRecord {
+    pub id: String,
+    pub account_id: String,
+    pub account_name: String,
+    /// 签到类型快照（账号删除后记录仍可读）。
+    pub kind: String,
+    /// schedule | manual | catch_up
+    pub trigger: String,
+    /// 规则时区的本地日期 YYYY-MM-DD。
+    pub date: String,
+    pub started_at: i64,
+    pub finished_at: i64,
+    pub state: String,
+    pub summary: String,
+    pub steps: Vec<Step>,
+    pub daily_num: Option<i64>,
+    pub cgold: Option<i64>,
+    pub silver: Option<i64>,
+}
+
+impl RunRecord {
+    #[unconfined]
+    pub fn new(id: &str, account_id: &str, account_name: &str, kind: &str, trigger: &str, date: &str, started_at: i64) -> RunRecord {
+        RunRecord {
+            id: id.to_string(),
+            account_id: account_id.to_string(),
+            account_name: account_name.to_string(),
+            kind: kind.to_string(),
+            trigger: trigger.to_string(),
+            date: date.to_string(),
+            started_at,
+            finished_at: started_at,
+            state: STATE_RUNNING.to_string(),
+            summary: String::new(),
+            steps: Vec::new(),
+            daily_num: None,
+            cgold: None,
+            silver: None,
+        }
+    }
+
+    #[unconfined]
+    pub fn to_json(&self) -> Json {
+        let mut o = Json::obj();
+        o.set("id", Json::Str(self.id.clone()));
+        o.set("account_id", Json::Str(self.account_id.clone()));
+        o.set("account_name", Json::Str(self.account_name.clone()));
+        o.set("kind", Json::Str(self.kind.clone()));
+        o.set("trigger", Json::Str(self.trigger.clone()));
+        o.set("date", Json::Str(self.date.clone()));
+        o.set("started_at", Json::Int(self.started_at));
+        o.set("finished_at", Json::Int(self.finished_at));
+        o.set("state", Json::Str(self.state.clone()));
+        o.set("summary", Json::Str(self.summary.clone()));
+        let mut steps = Vec::new();
+        for s in &self.steps {
+            let mut so = Json::obj();
+            so.set("name", Json::Str(s.name.clone()));
+            so.set("started_at", Json::Int(s.started_at));
+            so.set("finished_at", Json::Int(s.finished_at));
+            so.set("state", Json::Str(s.state.clone()));
+            so.set("http_status", Json::Int(s.http_status));
+            so.set("error_code", match &s.error_code {
+                Some(c) => Json::Str(c.clone()),
+                None => Json::Null,
+            });
+            so.set("message", Json::Str(s.message.clone()));
+            steps.push(so);
+        }
+        o.set("steps", Json::Arr(steps));
+        o.set("daily_num", opt_int(self.daily_num));
+        o.set("cgold", opt_int(self.cgold));
+        o.set("silver", opt_int(self.silver));
+        o
+    }
+
+    #[unconfined]
+    pub fn from_json(v: &Json) -> Option<RunRecord> {
+        let started = v.get("started_at").and_then(|x| x.as_i64())?;
+        let mut r = RunRecord::new(
+            v.get("id").and_then(|x| x.as_str()).unwrap_or(""),
+            v.get("account_id").and_then(|x| x.as_str()).unwrap_or(""),
+            v.get("account_name").and_then(|x| x.as_str()).unwrap_or(""),
+            v.get("kind").and_then(|x| x.as_str()).unwrap_or(crate::sites::SMZDM),
+            v.get("trigger").and_then(|x| x.as_str()).unwrap_or("schedule"),
+            v.get("date").and_then(|x| x.as_str()).unwrap_or(""),
+            started,
+        );
+        r.finished_at = v.get("finished_at").and_then(|x| x.as_i64()).unwrap_or(started);
+        r.state = v.get("state").and_then(|x| x.as_str()).unwrap_or(STATE_FAILED).to_string();
+        r.summary = v.get("summary").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if let Some(steps) = v.get("steps").and_then(|x| x.as_arr()) {
+            for s in steps {
+                let started_at = s.get("started_at").and_then(|x| x.as_i64()).unwrap_or(started);
+                r.steps.push(Step {
+                    name: s.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    started_at,
+                    finished_at: s.get("finished_at").and_then(|x| x.as_i64()).unwrap_or(started_at),
+                    state: s.get("state").and_then(|x| x.as_str()).unwrap_or("failed").to_string(),
+                    http_status: s.get("http_status").and_then(|x| x.as_i64()).unwrap_or(0),
+                    error_code: s.get("error_code").and_then(|x| x.as_i64_lenient()).map(|c| c.to_string()),
+                    message: s.get("message").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                });
+            }
+        }
+        r.daily_num = v.get("daily_num").and_then(|x| x.as_i64());
+        r.cgold = v.get("cgold").and_then(|x| x.as_i64());
+        r.silver = v.get("silver").and_then(|x| x.as_i64());
+        Some(r)
+    }
+}
+
+#[unconfined]
+fn opt_int(v: Option<i64>) -> Json {
+    match v {
+        Some(i) => Json::Int(i),
+        None => Json::Null,
+    }
+}
+
+/// 运行记录存储：`path` 为 JSONL 文件；`keep` 为内存保留条数。
+#[derive(Debug, Drop)]
+pub struct RunStore {
+    pub path: String,
+    pub keep: i64,
+    /// 新的在前。
+    pub records: Vec<RunRecord>,
+    /// 上次读入/写入后的文件字节数，用于发现外部修改（如 CLI `--once`）。
+    loaded_len: u64,
+}
+
+impl RunStore {
+    #[unconfined]
+    pub fn open(path: &str, keep: i64) -> RunStore {
+        let mut store = RunStore { path: path.to_string(), keep, records: Vec::new(), loaded_len: 0 };
+        store.reload();
+        store
+    }
+
+    /// 从文件重读最近 `keep` 条。
+    #[unconfined]
+    fn reload(&mut self) {
+        let mut records = Vec::new();
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => {
+                self.loaded_len = text.len() as u64;
+                let mut lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+                lines.reverse();
+                for line in lines.iter().take(self.keep.max(10) as usize) {
+                    if let Ok(v) = json::parse(line) {
+                        if let Some(r) = RunRecord::from_json(&v) {
+                            records.push(r);
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                self.loaded_len = 0;
+            }
+        }
+        self.records = records;
+    }
+
+    /// 文件大小与上次不一致（被其他进程写过）时重读。
+    #[unconfined]
+    pub fn refresh_if_changed(&mut self) {
+        let len = match std::fs::metadata(&self.path) {
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        };
+        if len != self.loaded_len {
+            self.reload();
+        }
+    }
+
+    /// 记录一条运行：内存中保持最新在前，并把最近 `keep` 条整文件原子重写（临时文件 + rename，抗崩溃）。
+    #[unconfined]
+    pub fn append(&mut self, record: &RunRecord) -> Result<(), String> {
+        self.remember(record.clone());
+        let mut text = String::new();
+        let mut i = self.records.len();
+        while i > 0 {
+            i -= 1;
+            text.push_str(&self.records[i].to_json().to_string());
+            text.push('\n');
+        }
+        let tmp = format!("{}.tmp", self.path);
+        std::fs::write(&tmp, text.as_bytes()).map_err(|e| format!("写入运行记录失败：{}", e))?;
+        self.loaded_len = text.len() as u64;
+        std::fs::rename(&tmp, &self.path).map_err(|e| format!("替换运行记录失败：{}", e))?;
+        Ok(())
+    }
+
+    /// 只更新内存（用于 running 状态的即时展示）。
+    #[unconfined]
+    pub fn remember(&mut self, record: RunRecord) {
+        if let Some(pos) = self.records.iter().position(|r| r.id == record.id) {
+            self.records[pos] = record;
+        } else {
+            self.records.insert(0, record);
+        }
+        while self.records.len() as i64 > self.keep {
+            self.records.pop();
+        }
+    }
+
+    #[unconfined]
+    pub fn latest_for(&self, account_id: &str, date: &str) -> Option<&RunRecord> {
+        self.records.iter().find(|r| r.account_id == account_id && r.date == date)
+    }
+
+    #[unconfined]
+    pub fn for_account(&self, account_id: &str, limit: usize) -> Vec<&RunRecord> {
+        self.records
+            .iter()
+            .filter(|r| r.account_id == account_id)
+            .take(limit)
+            .collect()
+    }
+
+    #[unconfined]
+    pub fn running_now(&self, account_id: &str) -> bool {
+        self.records.iter().any(|r| r.account_id == account_id && r.state == STATE_RUNNING)
+    }
+}

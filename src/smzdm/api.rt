@@ -1,0 +1,219 @@
+//! 值得买五个接口的请求封装（经 nginx 出网代理，明文 HTTP）。
+//!
+//! 流程：`show_view_v2` → `checkin` → `all_reward` →（可选）`extra_reward` → `vip`（协议说明见 docs/smzdm-protocol.md）。
+//! 本模块只负责"发请求、拿 JSON"，节奏等待/重试/状态机在 runner 中。
+
+use std::time::Duration;
+
+use crate::http::client::{self, HttpError, Request, Response};
+use crate::json::{self, Json};
+use crate::smzdm::{cookie, model, sign, sk, USER_API_HOST};
+use crate::util::httpdate;
+
+pub const PATH_SHOW_VIEW: &str = "/checkin/show_view_v2";
+pub const PATH_CHECKIN: &str = "/checkin";
+pub const PATH_ALL_REWARD: &str = "/checkin/all_reward";
+pub const PATH_EXTRA_REWARD: &str = "/checkin/extra_reward";
+pub const PATH_VIP: &str = "/vip";
+pub const PATH_SERVER_TIME: &str = "/get_server_time";
+
+/// 一次接口调用的结果。
+#[derive(Debug, Clone, Drop)]
+pub struct ApiCall {
+    pub path: String,
+    pub status: u16,
+    pub json: Option<Json>,
+    /// 响应体文本（受 HTTP 客户端 1 MiB 上限保护；用于调试输出，不写入运行记录）。
+    pub body_preview: String,
+    /// 响应的 Date 头（经 nginx 透传的上游时间）。
+    pub date_header: Option<String>,
+}
+
+impl ApiCall {
+    #[unconfined]
+    pub fn error_code(&self) -> Option<i64> {
+        self.json.as_ref().and_then(model::error_code)
+    }
+
+    #[unconfined]
+    pub fn is_success(&self) -> bool {
+        self.json.as_ref().map(model::is_success).unwrap_or(false)
+    }
+}
+
+#[derive(Debug, Clone, Drop)]
+pub struct ApiClient {
+    /// nginx 地址，如 `127.0.0.1:8080`。
+    pub proxy_host: String,
+    pub app_version: String,
+    pub app_version_rev: String,
+    pub timeout_secs: u64,
+}
+
+impl ApiClient {
+    #[unconfined]
+    pub fn new(proxy_host: &str, app_version: &str, app_version_rev: &str) -> ApiClient {
+        ApiClient {
+            proxy_host: proxy_host.to_string(),
+            app_version: app_version.to_string(),
+            app_version_rev: app_version_rev.to_string(),
+            timeout_secs: 30,
+        }
+    }
+
+    #[unconfined]
+    fn user_agent(&self) -> String {
+        crate::smzdm::user_agent(&self.app_version, &self.app_version_rev)
+    }
+
+    #[unconfined]
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout_secs)
+    }
+
+    /// 发 POST：公共参数 + 业务参数 + sign；返回解析后的响应。
+    #[unconfined]
+    pub fn post(
+        &self,
+        path: &str,
+        cookie_android: &str,
+        business: &[(&str, &str)],
+        server_time_ms: i64,
+        now_unix: i64,
+    ) -> Result<ApiCall, HttpError> {
+        let form = sign::build_form(business, &self.app_version, server_time_ms);
+        let mut form = form;
+        form.push_sign();
+        let body = form.to_urlencoded();
+        let request_key = sign::request_key(crate::util::rand::random_u32(), now_unix);
+        let request = Request::new("POST", &format!("/egress/user-api{}", path))
+            .header("Host", USER_API_HOST)
+            .header("User-Agent", &self.user_agent())
+            .header("request_key", &request_key)
+            .header("Accept", "*/*")
+            .header("Accept-Encoding", "identity")
+            .header("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+            .header("Cookie", cookie_android)
+            .body(body.into_bytes());
+        self.send(path, request)
+    }
+
+    #[unconfined]
+    fn send(&self, path: &str, request: Request) -> Result<ApiCall, HttpError> {
+        let response: Response = client::send(&self.proxy_host, &request, self.timeout())?;
+        let body_text = response.body_str().unwrap_or("").to_string();
+        let json = json::parse(&body_text).ok();
+        let preview: String = body_text;
+        Ok(ApiCall {
+            path: path.to_string(),
+            status: response.status,
+            json,
+            body_preview: preview,
+            date_header: response.header("date").map(|s| s.to_string()),
+        })
+    }
+
+    /// 值得买服务器时间（Unix 秒）：读 `/get_server_time` 的 Date 头；失败返回 `None`。
+    #[unconfined]
+    pub fn server_time(&self) -> Option<i64> {
+        let request = Request::new("GET", &format!("/egress/app-api{}", PATH_SERVER_TIME))
+            .header("Host", crate::smzdm::APP_API_HOST)
+            .header("User-Agent", &self.user_agent())
+            .header("Accept", "*/*")
+            .header("Accept-Encoding", "identity");
+        let response = client::send(&self.proxy_host, &request, self.timeout()).ok()?;
+        let date = response.header("date")?;
+        httpdate::parse_http_date(date)
+    }
+
+    /// 步骤 1：签到卡片（也用于"测试连接"，不签到）。
+    #[unconfined]
+    pub fn show_view(&self, cookie_android: &str, server_time_ms: i64, now_unix: i64) -> Result<ApiCall, HttpError> {
+        self.post(PATH_SHOW_VIEW, cookie_android, &[], server_time_ms, now_unix)
+    }
+
+    /// 步骤 2：签到。
+    #[unconfined]
+    pub fn checkin(
+        &self,
+        cookie_android: &str,
+        sk_value: &str,
+        token: &str,
+        server_time_ms: i64,
+        now_unix: i64,
+    ) -> Result<ApiCall, HttpError> {
+        let business = [
+            ("touchstone_event", ""),
+            ("sk", sk_value),
+            ("token", token),
+            ("captcha", ""),
+        ];
+        self.post(PATH_CHECKIN, cookie_android, &business, server_time_ms, now_unix)
+    }
+
+    /// 步骤 3：当日奖励。
+    #[unconfined]
+    pub fn all_reward(&self, cookie_android: &str, server_time_ms: i64, now_unix: i64) -> Result<ApiCall, HttpError> {
+        self.post(PATH_ALL_REWARD, cookie_android, &[], server_time_ms, now_unix)
+    }
+
+    /// 步骤 4：连签额外奖励。
+    #[unconfined]
+    pub fn extra_reward(&self, cookie_android: &str, server_time_ms: i64, now_unix: i64) -> Result<ApiCall, HttpError> {
+        self.post(PATH_EXTRA_REWARD, cookie_android, &[], server_time_ms, now_unix)
+    }
+
+    /// 步骤 5：会员/经验信息。
+    #[unconfined]
+    pub fn vip(&self, cookie_android: &str, token: &str, server_time_ms: i64, now_unix: i64) -> Result<ApiCall, HttpError> {
+        let business = [("token", token), ("create_center_view", "")];
+        self.post(PATH_VIP, cookie_android, &business, server_time_ms, now_unix)
+    }
+}
+
+/// 账号的登录材料：重建后的安卓 Cookie、sk、token。
+#[derive(Debug, Clone, PartialEq, Eq, Drop)]
+pub struct Credentials {
+    pub cookie_android: String,
+    pub sk: String,
+    pub token: String,
+    pub device_id: String,
+    pub user_id: Option<String>,
+}
+
+/// 由原始 Cookie（+ 可选真实 sk）生成登录材料。
+#[unconfined]
+pub fn prepare_credentials(
+    raw_cookie: &str,
+    real_sk: &str,
+    app_version: &str,
+    app_version_rev: &str,
+) -> Credentials {
+    let mut android = cookie::rebuild_android(raw_cookie, app_version, app_version_rev);
+    let token = cookie::token(&android).unwrap_or_default();
+    let user_id = cookie::user_id(&android);
+    let real_sk = real_sk.trim();
+
+    let (sk_value, device_id) = if !real_sk.is_empty() {
+        // 用真实 sk：解出设备段并把 Cookie 的 device_rid 对齐。
+        match user_id.as_deref().and_then(|uid| sk::decode_sk_device(real_sk, uid)) {
+            Some(dev) => {
+                android = sk::align_device_rid(&android, &dev);
+                (real_sk.to_string(), dev)
+            }
+            None => {
+                // 解不出设备段（无效或与账号不符）：按脚本行为仍发送它，但记录不了设备。
+                (real_sk.to_string(), String::new())
+            }
+        }
+    } else if let Some(uid) = user_id.as_deref() {
+        let dev = sk::device_id_for(uid);
+        android = sk::align_device_rid(&android, &dev);
+        (sk::make_sk(uid, &dev), dev)
+    } else {
+        // Cookie 里没有 smzdm_id：最后一档发 sk=1（脚本行为），并提示重新抓包。
+        ("1".to_string(), String::new())
+    };
+
+    Credentials { cookie_android: android, sk: sk_value, token, device_id, user_id }
+}

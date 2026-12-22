@@ -1,0 +1,210 @@
+#![targets("x86_64-linux")]
+
+// simple-check-in 入口：`serve`（默认）、`--once <账号>`、`--test <账号>`。
+//
+// 纯 Rattle（.rt）：发布必须通过 Bazel 的验证构建（证明 + O3）。
+
+mod api;
+mod config;
+mod crypto;
+mod http;
+mod json;
+mod runner;
+mod schedule;
+mod scheduler;
+mod sites;
+mod smzdm;
+mod store;
+mod time;
+mod util;
+mod vectors;
+
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+
+pub const VERSION: &str = "0.1.0";
+
+#[unconfined]
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut data_dir = String::from("data");
+    let mut command = String::from("serve");
+    let mut target = String::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data-dir" if i + 1 < args.len() => {
+                data_dir = args[i + 1].clone();
+                i += 2;
+            }
+            "--raw-step" if i + 2 < args.len() => {
+                command = "raw-step".to_string();
+                target = format!("{} {}", args[i + 1], args[i + 2]);
+                i += 3;
+            }
+            "--once" | "--test" if i + 1 < args.len() => {
+                command = args[i].trim_start_matches('-').to_string();
+                target = args[i + 1].clone();
+                i += 2;
+            }
+            "serve" => {
+                command = "serve".to_string();
+                i += 1;
+            }
+            "--help" | "-h" => {
+                print_help();
+                return;
+            }
+            other => {
+                eprintln!("未知参数：{}", other);
+                print_help();
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let state = match api::AppState::new(&data_dir) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("初始化失败：{}", e);
+            std::process::exit(1);
+        }
+    };
+
+    match command.as_str() {
+        "once" => run_once(&state, &target, false),
+        "test" => test_account(&state, &target),
+        "raw-step" => raw_step(&state, &target),
+        _ => serve(state),
+    }
+}
+
+#[unconfined]
+fn serve(state: Arc<api::AppState>) {
+    let listen = state.config().settings.listen.clone();
+    println!("[main] simple-check-in {} 监听 http://{}", VERSION, listen);
+    let sched_state = state.clone();
+    std::thread::spawn(move || scheduler::run(sched_state));
+    if let Err(e) = http::server::serve(&listen, state) {
+        eprintln!("[main] HTTP 服务退出：{}", e);
+        std::process::exit(1);
+    }
+}
+
+#[unconfined]
+fn run_once(state: &Arc<api::AppState>, account_id: &str, fast: bool) {
+    let config = state.config();
+    let account = match config.account_index(account_id).and_then(|i| config.accounts.get(i)) {
+        Some(a) => a.clone(),
+        None => {
+            eprintln!("账号不存在：{}", account_id);
+            std::process::exit(1);
+        }
+    };
+    if !sites::supported(&account.kind) {
+        eprintln!("暂不支持的签到类型：{}", account.kind);
+        std::process::exit(1);
+    }
+    let client = smzdm::api::ApiClient::new(&config.settings.proxy_host, &config.settings.app_version, &config.settings.app_version_rev);
+    let creds = smzdm::api::prepare_credentials(&account.cookie, &account.sk, &config.settings.app_version, &config.settings.app_version_rev);
+    let tz = config.rule_for(&account).tz_offset_minutes;
+    let started = util::rand::now_unix();
+    let r = util::rand::random_u32();
+    let rb = r.to_be_bytes();
+    let run_id = format!(
+        "run_{}_{}",
+        started,
+        crypto::hex::encode_lower(&rb)
+    );
+    let outcome = runner::execute(&creds, &account.id, &account.name, &account.kind, "manual", &client, runner::Pace { fast }, tz, &run_id);
+    scheduler::persist_outcome(state, &account.id, &outcome.record);
+    println!("{}", outcome.record.to_json().to_string());
+    if outcome.record.state != store::STATE_SUCCESS && outcome.record.state != store::STATE_PARTIAL {
+        std::process::exit(1);
+    }
+}
+
+#[unconfined]
+fn test_account(state: &Arc<api::AppState>, account_id: &str) {
+    let config = state.config();
+    let account = match config.account_index(account_id).and_then(|i| config.accounts.get(i)) {
+        Some(a) => a.clone(),
+        None => {
+            eprintln!("账号不存在：{}", account_id);
+            std::process::exit(1);
+        }
+    };
+    if !sites::supported(&account.kind) {
+        eprintln!("暂不支持的签到类型：{}", account.kind);
+        std::process::exit(1);
+    }
+    let client = smzdm::api::ApiClient::new(&config.settings.proxy_host, &config.settings.app_version, &config.settings.app_version_rev);
+    let creds = smzdm::api::prepare_credentials(&account.cookie, &account.sk, &config.settings.app_version, &config.settings.app_version_rev);
+    let now = util::rand::now_unix();
+    let server_now = client.server_time().unwrap_or(now);
+    match client.show_view(&creds.cookie_android, server_now.wrapping_mul(1000), now) {
+        Ok(call) => {
+            println!("{}", call.body_preview);
+            if !call.is_success() {
+                std::process::exit(1);
+            }
+        }
+        Err(e) => {
+            eprintln!("请求失败：{}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+/// 调试：`--raw-step <账号id> <步骤> --data-dir DIR`，步骤为 show_view | checkin | all_reward | extra_reward | vip，
+/// 打印该接口的原始响应（不含请求凭据），用于接口变化时排查。
+#[unconfined]
+fn raw_step(state: &Arc<api::AppState>, arg: &str) {
+    let mut parts = arg.splitn(2, ' ');
+    let account_id = parts.next().unwrap_or("");
+    let step = parts.next().unwrap_or("").trim();
+    let config = state.config();
+    let account = match config.account_index(account_id).and_then(|i| config.accounts.get(i)) {
+        Some(a) => a.clone(),
+        None => {
+            eprintln!("用法：--raw-step <账号id> <show_view|checkin|all_reward|extra_reward|vip> --data-dir DIR");
+            std::process::exit(2);
+        }
+    };
+    if !sites::supported(&account.kind) {
+        eprintln!("暂不支持的签到类型：{}", account.kind);
+        std::process::exit(1);
+    }
+    let client = smzdm::api::ApiClient::new(&config.settings.proxy_host, &config.settings.app_version, &config.settings.app_version_rev);
+    let creds = smzdm::api::prepare_credentials(&account.cookie, &account.sk, &config.settings.app_version, &config.settings.app_version_rev);
+    let now = util::rand::now_unix();
+    let server_now = client.server_time().unwrap_or(now);
+    let call = match step {
+        "show_view" => client.show_view(&creds.cookie_android, server_now.wrapping_mul(1000), now),
+        "checkin" => client.checkin(&creds.cookie_android, &creds.sk, &creds.token, server_now.wrapping_mul(1000), now),
+        "all_reward" => client.all_reward(&creds.cookie_android, server_now.wrapping_mul(1000), now),
+        "extra_reward" => client.extra_reward(&creds.cookie_android, server_now.wrapping_mul(1000), now),
+        "vip" => client.vip(&creds.cookie_android, &creds.token, server_now.wrapping_mul(1000), now),
+        other => {
+            eprintln!("未知步骤：{}", other);
+            std::process::exit(2);
+        }
+    };
+    match call {
+        Ok(c) => println!("{} {}\n{}", c.path, c.status, c.body_preview),
+        Err(e) => {
+            eprintln!("请求失败：{}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+#[unconfined]
+fn print_help() {
+    println!(
+        "simple-check-in {}\n\n用法：\n  simple_check_in serve [--data-dir DIR]   启动服务（默认）\n  simple_check_in --once <账号id> [--data-dir DIR]   立即执行一次签到\n  simple_check_in --test <账号id> [--data-dir DIR]    只测试登录态（show_view_v2）\n  simple_check_in --raw-step <账号id> <步骤> --data-dir DIR   调试：打印某接口的原始响应",
+        VERSION
+    );
+}

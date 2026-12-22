@@ -1,0 +1,220 @@
+//! 公历 ↔ Unix 时间换算（Howard Hinnant 的 `days_from_civil` / `civil_from_days`）。
+//!
+//! 不依赖时区数据库：规则里的时区是固定 UTC 偏移（中国 +08:00 无夏令时）。
+//! 纯函数，核心换算均以 `#[total]` 契约验证。
+
+pub const SECS_PER_DAY: i64 = 86_400;
+
+#[total]
+pub fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+/// 1970-01-01 → 0。`m` ∈ 1..=12，`d` ≥ 1。
+#[total]
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y.wrapping_sub(1) } else { y };
+    let era = if y >= 0 { y } else { y.wrapping_sub(399) }.wrapping_div(400);
+    let yoe = y.wrapping_sub(era.wrapping_mul(400)); // [0, 399]
+    let mp = if m > 2 { m.wrapping_sub(3) } else { m.wrapping_add(9) }; // 3 月为 0
+    let doy = mp.wrapping_mul(153).wrapping_add(2).wrapping_div(5).wrapping_add(d).wrapping_sub(1); // [0, 365]
+    let doe = yoe.wrapping_mul(365).wrapping_add(yoe.wrapping_div(4)).wrapping_sub(yoe.wrapping_div(100)).wrapping_add(doy); // [0, 146096]
+    era.wrapping_mul(146_097).wrapping_add(doe).wrapping_sub(719_468)
+}
+
+/// 返回 (年, 月, 日)。
+#[total]
+pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z.wrapping_add(719_468);
+    let era = if z >= 0 { z } else { z.wrapping_sub(146_096) }.wrapping_div(146_097);
+    let doe = z.wrapping_sub(era.wrapping_mul(146_097)); // [0, 146096]
+    let yoe = doe
+        .wrapping_sub(doe.wrapping_div(1460))
+        .wrapping_add(doe.wrapping_div(36_524))
+        .wrapping_sub(doe.wrapping_div(146_096))
+        .wrapping_div(365); // [0, 399]
+    let y = yoe.wrapping_add(era.wrapping_mul(400));
+    let doy = doe.wrapping_sub(yoe.wrapping_mul(365).wrapping_add(yoe.wrapping_div(4)).wrapping_sub(yoe.wrapping_div(100))); // [0, 365]
+    let mp = doy.wrapping_mul(5).wrapping_add(2).wrapping_div(153); // [0, 11]
+    let d = doy.wrapping_sub(mp.wrapping_mul(153).wrapping_add(2).wrapping_div(5)).wrapping_add(1); // [1, 31]
+    let m = if mp < 10 { mp.wrapping_add(3) } else { mp.wrapping_sub(9) }; // [1, 12]
+    (if m <= 2 { y.wrapping_add(1) } else { y }, m, d)
+}
+
+/// 某一天距 1970-01-01 的天数。
+#[total]
+pub fn weekday(days: i64) -> i64
+    ensures { specs.IsWeekday result }
+{
+    // 1970-01-01 是周四（4）。0 = 周日 .. 6 = 周六。
+    let w = days.wrapping_add(4).wrapping_rem(7);
+    if w < 0 {
+        w.wrapping_add(7)
+    } else {
+        w
+    }
+}
+
+/// 固定时区下的本地时间各字段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Drop)]
+pub struct LocalTime {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+    /// 本地日期距 1970-01-01 的天数。
+    pub days: i64,
+    pub secs_of_day: i64,
+}
+
+#[total]
+pub fn to_local(unix_secs: i64, tz_offset_minutes: i32) -> LocalTime {
+    let local = unix_secs.wrapping_add(i64::from(tz_offset_minutes).wrapping_mul(60));
+    let mut days = local.wrapping_div(SECS_PER_DAY);
+    let mut rem = local.wrapping_rem(SECS_PER_DAY);
+    if rem < 0 {
+        rem = rem.wrapping_add(SECS_PER_DAY);
+        days = days.wrapping_sub(1);
+    }
+    let (year, month, day) = civil_from_days(days);
+    LocalTime {
+        year,
+        month,
+        day,
+        hour: rem / 3600,
+        minute: (rem % 3600) / 60,
+        second: rem % 60,
+        days,
+        secs_of_day: rem,
+    }
+}
+
+/// 固定时区下的本地时刻 → Unix 秒。
+#[total]
+pub fn from_local(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64, tz_offset_minutes: i32) -> i64 {
+    days_from_civil(year, month, day).wrapping_mul(SECS_PER_DAY)
+        .wrapping_add(hour.wrapping_mul(3600))
+        .wrapping_add(minute.wrapping_mul(60))
+        .wrapping_add(second)
+        .wrapping_sub(i64::from(tz_offset_minutes).wrapping_mul(60))
+}
+
+/// "HH:MM" → (时, 分)。
+pub fn parse_hhmm(text: &str) -> Option<(i64, i64)> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 5 || bytes[2] != b':' {
+        return None;
+    }
+    let h = two_digits(bytes[0], bytes[1])?;
+    let m = two_digits(bytes[3], bytes[4])?;
+    if h > 23 || m > 59 {
+        return None;
+    }
+    Some((h, m))
+}
+
+fn two_digits(a: u8, b: u8) -> Option<i64> {
+    if a >= b'0' && a <= b'9' && b >= b'0' && b <= b'9' {
+        Some(i64::from(a - b'0').wrapping_mul(10).wrapping_add(i64::from(b - b'0')))
+    } else {
+        None
+    }
+}
+
+fn digits_only(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] < b'0' || bytes[i] > b'9' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// "YYYY-MM-DD" → (年, 月, 日)。
+pub fn parse_date(text: &str) -> Option<(i64, i64, i64)> {
+    let parts: Vec<&str> = text.split('-').collect();
+    if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 {
+        return None;
+    }
+    if !digits_only(parts[0]) || !digits_only(parts[1]) || !digits_only(parts[2]) {
+        return None;
+    }
+    let y: i64 = parts[0].parse().ok()?;
+    let m: i64 = parts[1].parse().ok()?;
+    let d: i64 = parts[2].parse().ok()?;
+    if m < 1 || m > 12 || d < 1 || d > days_in_month(y, m) {
+        return None;
+    }
+    Some((y, m, d))
+}
+
+#[total]
+pub fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+pub fn pad2(n: i64) -> String {
+    if n >= 0 && n < 10 {
+        format!("0{}", n)
+    } else {
+        format!("{}", n)
+    }
+}
+
+pub fn pad4(n: i64) -> String {
+    if n < 0 {
+        return format!("{}", n);
+    }
+    if n < 1000 {
+        let s = format!("{}", n);
+        let mut out = String::new();
+        let mut pad = 0usize;
+        while pad.saturating_add(s.len()) < 4 {
+            out.push('0');
+            pad = pad.wrapping_add(1);
+        }
+        out.push_str(&s);
+        out
+    } else {
+        format!("{}", n)
+    }
+}
+
+/// 本地日期 "YYYY-MM-DD"（距 1970-01-01 的天数）。
+pub fn format_date(days: i64) -> String {
+    let (y, m, d) = civil_from_days(days);
+    format!("{}-{}-{}", pad4(y), pad2(m), pad2(d))
+}
+
+/// 本地时间 "YYYY-MM-DD HH:MM:SS"。
+pub fn format_local(unix_secs: i64, tz_offset_minutes: i32) -> String {
+    let lt = to_local(unix_secs, tz_offset_minutes);
+    format!(
+        "{}-{}-{} {}:{}:{}",
+        pad4(lt.year),
+        pad2(lt.month),
+        pad2(lt.day),
+        pad2(lt.hour),
+        pad2(lt.minute),
+        pad2(lt.second)
+    )
+}

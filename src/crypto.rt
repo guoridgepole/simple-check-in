@@ -1,0 +1,10 @@
+//! 加密/编码原语：值得买 App 端协议所需的全部算法。
+//!
+//! 全部为纯函数，并以 `#[never_panics]`（`hex::value` 为 `#[total]`）验证不 panic。
+//! 正确性以 `tests/vectors/crypto.json`（Node/OpenSSL/CryptoJS 三方一致）为基准，见 tools/gen-crypto-vectors.mjs。
+
+pub mod base64;
+pub mod des;
+pub mod hex;
+pub mod md5;
+pub mod sha256;

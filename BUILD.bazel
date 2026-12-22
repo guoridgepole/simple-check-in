@@ -1,0 +1,16 @@
+"""simple-check-in 的 Bazel 构建目标。"""
+
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+
+rattle_binary(
+    name = "simple_check_in",
+    o3 = True,
+    deps = ["@rattle//library/std"],
+)
+
+# crate 内的 #[test]（src/tests.rt）：向量对照、JSON 不 panic、时间/规则。
+rattle_test(
+    name = "simple_check_in_test",
+    size = "small",
+    crate = ":simple_check_in",
+)

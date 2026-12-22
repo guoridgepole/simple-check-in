@@ -1,0 +1,62 @@
+//! HTTP 日期（RFC 1123，如 `Tue, 22 Dec 2026 10:10:26 GMT`）→ Unix 秒。
+
+use crate::time;
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// 解析；格式不符返回 `None`。只接受 GMT。
+pub fn parse_http_date(text: &str) -> Option<i64> {
+    let trimmed = text.trim();
+    let parts: Vec<&str> = trimmed.split(' ').filter(|p| !p.is_empty()).collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    // parts[0] = 星期（带逗号），parts[1] = 日，parts[2] = 月，parts[3] = 年，parts[4] = 时:分:秒，parts[5] = GMT
+    let day: i64 = parts[1].parse().ok()?;
+    let month = month_index(parts[2])?;
+    let year: i64 = parts[3].parse().ok()?;
+    if !parts[5].eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let hms: Vec<&str> = parts[4].split(':').collect();
+    if hms.len() != 3 {
+        return None;
+    }
+    let hour: i64 = hms[0].parse().ok()?;
+    let minute: i64 = hms[1].parse().ok()?;
+    let second: i64 = hms[2].parse().ok()?;
+    if day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    Some(time::from_local(year, month, day, hour, minute, second, 0))
+}
+
+fn month_index(name: &str) -> Option<i64> {
+    let mut i = 0usize;
+    while i < 12 {
+        if MONTHS[i].eq_ignore_ascii_case(name) {
+            return Some(i as i64 + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_http_date;
+    use crate::time;
+
+    #[test]
+    fn parses() {
+        assert_eq!(
+            parse_http_date("Tue, 22 Dec 2026 10:10:26 GMT"),
+            Some(time::from_local(2026, 12, 22, 10, 10, 26, 0))
+        );
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(parse_http_date("Tue, 22 Dec 2026 10:10:26 PST"), None);
+        assert_eq!(parse_http_date("garbage"), None);
+    }
+}

@@ -1,0 +1,5 @@
+# 本地选项（不纳入版本库）
+try-import %workspace%/user.bazelrc
+
+# 限制并行度，控制证明构建的内存占用。
+build --jobs=8

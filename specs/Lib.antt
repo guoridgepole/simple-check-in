@@ -1,0 +1,7 @@
+-- simple-check-in specifications
+
+from RattleGenerated.Prelude use ℤ, pos, ◌≤ℤ◌, ◌<ℤ◌
+
+-- 星期值域：0 = 周日 … 6 = 周六。
+abbrev pub IsWeekday : ℤ → Type 0
+IsWeekday w = (pos 0 ≤ℤ w) × (w <ℤ pos 7)

@@ -1,0 +1,215 @@
+# 管理 API 契约（v1）
+
+Rattle 进程在 `127.0.0.1:8090` 提供 JSON API；nginx 把 `/api/` 反代到它，并直接托管静态页面。
+前端只依赖本文件。后端实现必须与本文件逐字段一致。
+
+## 约定
+
+- 请求/响应均为 JSON（UTF-8），`Content-Type: application/json`。
+- 时间一律为 Unix 秒（整数）；日期为 `YYYY-MM-DD`（规则指定的时区）。
+- **统一信封**：成功 `{"ok": true, "data": ...}`；失败 `{"ok": false, "error": {"code": "...", "message": "..."}}`。
+- HTTP 状态码：200 成功；400 请求不合法；404 不存在；409 冲突（如正在运行）；500 内部错误。失败时也带信封。
+- 所有输入校验失败返回 400，`code = "bad_request"`，`message` 为可直接展示的中文。
+- Cookie、sk 等凭据**只在写入时出现**，任何读取接口都只返回脱敏值（`****` + 末 4 位，未设置则空串）。
+
+## 数据结构
+
+### Rule（签到时间规则）
+
+```json
+{
+  "mode": "daily",
+  "time": "09:10",
+  "weekdays": [1, 2, 3, 4, 5, 6],
+  "tz_offset_minutes": 480,
+  "jitter_minutes": 20,
+  "retry": { "max_attempts": 3, "backoff_minutes": [5, 15, 30] },
+  "stagger_seconds": [10, 30],
+  "catch_up": true
+}
+```
+
+| 字段 | 类型 | 约束 | 说明 |
+|---|---|---|---|
+| mode | `"daily"` \| `"weekly"` | 必填 | weekly 时按 weekdays 过滤 |
+| time | string | `HH:MM`，必填 | 规则时区的本地时间 |
+| weekdays | int[] | 0–6，0=周日；仅 weekly | 缺省为 1..6 |
+| tz_offset_minutes | int | -720..840 | 默认 480（+08:00） |
+| jitter_minutes | int | 0..180 | 到点后随机延迟 0..N 分钟 |
+| retry.max_attempts | int | 1..6 | 仅网络错误重试 |
+| retry.backoff_minutes | int[] | 1..6 个，每个 1..1440 | 第 i 次重试前等待 |
+| stagger_seconds | [int, int] | 0 ≤ a ≤ b ≤ 3600 | 多账号间隔 |
+| catch_up | bool | | 重启后错过当日时间则补跑 |
+
+### Account（账号）
+
+```json
+{
+  "id": "acc_7f3a9c21",
+  "name": "主账号",
+  "kind": "smzdm",
+  "kind_label": "什么值得买",
+  "enabled": true,
+  "cookie_masked": "****abcd",
+  "has_sk": false,
+  "sk_masked": "",
+  "rule": null,
+  "needs_relogin": false,
+  "today": {
+    "date": "2026-12-22",
+    "state": "success",
+    "started_at": 1767501000,
+    "finished_at": 1767501060,
+    "summary": "签到成功 12 天，金币 340，碎银 5",
+    "daily_num": 12,
+    "cgold": 340,
+    "silver": 5
+  },
+  "next_run_at": 1767587400
+}
+```
+
+- `today.state`：`none` | `running` | `success` | `partial` | `failed` | `needs_relogin`。
+- `partial`：签到成功但后续步骤（奖励/经验）失败。
+- `kind`：签到类型（`smzdm` = 什么值得买，V1 仅此一种），**创建后不可更改**；`kind_label` 为中文标签。
+- `rule` 为 `null` 表示使用默认规则。
+- `next_run_at`：按规则（含抖动前）算出的下一次时间；账号禁用或需重新登录时为 `null`。
+
+### AccountInput（新增/修改）
+
+```json
+{ "name": "主账号", "kind": "smzdm", "enabled": true, "cookie": "sess=...; smzdm_id=...", "sk": "", "rule": null, "clear_sk": false }
+```
+
+- `kind`：仅创建时生效，省略为 `smzdm`；修改时传入不同的值返回 400。
+
+- `cookie`：POST 必填；PUT 时省略或空串表示**保持不变**。
+- `sk`：可选；PUT 时空串表示保持不变；`clear_sk: true` 清除。
+- 返回 `Account`。
+
+### Run（一次运行）
+
+```json
+{
+  "id": "run_01J8Z9K2",
+  "account_id": "acc_7f3a9c21",
+  "account_name": "主账号",
+  "kind": "smzdm",
+  "kind_label": "什么值得买",
+  "trigger": "schedule",
+  "date": "2026-12-22",
+  "started_at": 1767501000,
+  "finished_at": 1767501060,
+  "state": "success",
+  "summary": "签到成功 12 天，金币 340，碎银 5",
+  "steps": [
+    {
+      "name": "checkin",
+      "started_at": 1767501012,
+      "finished_at": 1767501013,
+      "state": "success",
+      "http_status": 200,
+      "error_code": "0",
+      "message": ""
+    }
+  ]
+}
+```
+
+- `kind` / `kind_label`：运行时账号的签到类型快照（账号删除后记录仍可读）；旧记录缺省为 `smzdm`。
+- `trigger`：`schedule` | `manual` | `catch_up` | `retry`（网络错误后的自动重试）。
+- `state`：`running` | `success` | `partial` | `failed` | `needs_relogin`。
+- `steps[].name`：由签到类型决定；`smzdm` 为 `show_view` | `checkin` | `all_reward` | `extra_reward` | `vip`。
+- `steps[].state`：`success` | `failed` | `skipped`。
+- `error_code`：值得买返回的 `error_code`（原样，可能是数字或字符串）；无则为 `null`。
+- `message`：人类可读说明，**不含任何凭据**。
+
+### Settings
+
+```json
+{
+  "app_version": "11.1.98",
+  "app_version_rev": "1198",
+  "egress_base": "http://127.0.0.1:8080/egress",
+  "log_keep": 500,
+  "listen": "127.0.0.1:8090",
+  "server_time": 1767501000,
+  "config_version": 3,
+  "version": "0.1.0"
+}
+```
+
+`GET` 返回全部；`PUT` 只接受前四个字段，其余只读。
+
+## 接口
+
+| 方法 | 路径 | 请求 | 响应 `data` |
+|---|---|---|---|
+| GET | `/api/kinds` | — | `Kind[]`（`{kind, label}`） |
+| GET | `/api/status` | — | `Status` |
+| GET | `/api/accounts` | — | `Account[]` |
+| POST | `/api/accounts` | `AccountInput` | `Account` |
+| PUT | `/api/accounts/{id}` | `AccountInput` | `Account` |
+| DELETE | `/api/accounts/{id}` | — | `{"deleted": true}` |
+| POST | `/api/accounts/{id}/test` | — | `TestResult` |
+| POST | `/api/accounts/{id}/run` | — | `{"queued": true}` |
+| GET | `/api/rules` | — | `{"default": Rule}` |
+| PUT | `/api/rules` | `{"default": Rule}` | `{"default": Rule}` |
+| GET | `/api/rules/preview?count=5` | — | `{"runs": [unix秒,...]}` |
+| GET | `/api/runs?account={id}&limit=50` | — | `Run[]`（新的在前） |
+| GET | `/api/runs/{id}` | — | `Run` |
+| GET | `/api/settings` | — | `Settings` |
+| PUT | `/api/settings` | `Settings`（可写字段） | `Settings` |
+| GET | `/api/export?redact=1` | — | 完整配置 JSON（`redact=1` 时凭据脱敏） |
+| POST | `/api/import` | 配置 JSON | `{"imported": true}` |
+
+### Status
+
+```json
+{
+  "server_time": 1767501000,
+  "uptime_sec": 86400,
+  "config_version": 3,
+  "next_run_at": 1767587400,
+  "accounts": [
+    { "id": "acc_7f3a9c21", "name": "主账号", "enabled": true, "needs_relogin": false,
+      "today": { "...同 Account.today..." }, "next_run_at": 1767587400 }
+  ]
+}
+```
+
+### TestResult（测试连接：只调用 show_view_v2，不签到）
+
+```json
+{ "ok": true, "logged_in": true, "user_id": "10000001", "message": "登录态有效", "card": { "checkin_days": 11, "continue_reward": true } }
+```
+
+- `ok=false` 表示网络/代理错误；`logged_in=false` 表示 Cookie 失效（此时账号 `needs_relogin` 置为 true）。
+
+### 错误码
+
+| code | 场景 |
+|---|---|
+| `bad_request` | JSON 不合法、字段校验失败、规则非法 |
+| `not_found` | 账号/运行记录不存在 |
+| `conflict` | 账号正在运行中，拒绝再次触发 |
+| `internal` | 其他错误 |
+
+## 轮询建议
+
+总览页每 5 秒轮询 `/api/status`；运行中的账号可轮询 `/api/runs/{id}` 直到 `state != "running"`。
+
+## 澄清（实现与前端共同遵守）
+
+1. **信封**：成功只有 `ok` 与 `data`；失败只有 `ok` 与 `error`，两者不同时出现。
+2. **缺省字段**：未产生的字段**省略**而不是 `null`（如 `today` 在 `state=none` 时只有 `state`；`TestResult` 网络错误时无 `user_id`/`card`）。前端按"缺省 = null"处理。
+3. **运行中的记录**：`state = "running"`，`steps` 只包含已完成的步骤（进行中的步骤不出现）；`GET /api/runs` 的列表项**包含** `steps`。
+4. **分页**：`GET /api/runs` 的 `limit` 默认 50、上限 500，新的在前，只能"增大 limit"加载更多；`/api/rules/preview` 的 `count` 默认 5、上限 20。
+5. **AccountInput**：`name`、`enabled` 可省略（保持不变）；`cookie`/`sk` 空串或省略表示保持不变；`clear_sk: true` 优先于同次请求里的 `sk`。
+6. **更新 Cookie 后** `needs_relogin` 立即清除；`POST .../test` 与运行结果会再次判定并写回。
+7. **运行中的账号**：`POST .../run` 与 `DELETE` 均返回 409。删除账号后其历史 `Run` 保留（含 `account_name` 快照）。
+8. **导出/导入**：结构即 `config.json`（`version`、`accounts[]`、`rules.default`、`settings`）。导入整体替换配置；导入文件中形如 `****xxxx` 的脱敏 `cookie`/`sk` **不会覆盖**同 id 账号已有的真实值。
+9. **Settings**：`log_keep` 10..100000；`app_version`、`app_version_rev`、`proxy_host`（或 `egress_base`）非空；`listen`、`server_time`、`config_version`、`version` 只读。
+10. **规则**：`weekly` 且 `weekdays` 全为 false 为非法；`daily` 忽略 `weekdays`。`Account.today.date` 与 `next_run_at` 均按**该账号生效的规则时区**计算。
+11. **其他状态码**：未知路径或方法 → 404；请求体 > 1 MiB → 413；不支持 `Transfer-Encoding` → 501。
+12. **`Status.next_run_at`**：没有启用的账号时为 `null`（省略）。

@@ -1,0 +1,334 @@
+//! 配置模型（config.json）：账号、默认规则、设置；校验、序列化、原子读写。
+
+use crate::json::{self, Json};
+use crate::schedule::{self, Mode, Rule};
+use crate::sites;
+use crate::time;
+
+pub const CONFIG_VERSION: i64 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Drop)]
+pub struct Account {
+    pub id: String,
+    pub name: String,
+    /// 签到类型（见 `sites::KINDS`），创建后不可更改。缺省为 `smzdm`。
+    pub kind: String,
+    pub enabled: bool,
+    /// 原始抓包 Cookie（凭据，仅存储）。
+    pub cookie: String,
+    /// 真实 sk（可空）。
+    pub sk: String,
+    /// 账号专属规则；`None` 用默认规则。
+    pub rule: Option<Rule>,
+    /// 登录态失效（测试连接或运行时判定），需重新抓取 Cookie。
+    pub needs_relogin: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Drop)]
+pub struct Settings {
+    /// Rattle 进程监听地址，默认 127.0.0.1:8090。
+    pub listen: String,
+    /// nginx 出网代理地址，默认 127.0.0.1:8080。
+    pub proxy_host: String,
+    pub app_version: String,
+    pub app_version_rev: String,
+    /// 运行记录保留条数。
+    pub log_keep: i64,
+}
+
+impl Settings {
+    #[unconfined]
+    pub fn default_settings() -> Settings {
+        Settings {
+            listen: "127.0.0.1:8090".to_string(),
+            proxy_host: "127.0.0.1:8080".to_string(),
+            app_version: crate::smzdm::APP_VERSION.to_string(),
+            app_version_rev: crate::smzdm::APP_VERSION_REV.to_string(),
+            log_keep: 500,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Drop)]
+pub struct Config {
+    pub version: i64,
+    pub accounts: Vec<Account>,
+    pub default_rule: Rule,
+    pub settings: Settings,
+}
+
+impl Config {
+    #[unconfined]
+    pub fn default_config() -> Config {
+        Config {
+            version: CONFIG_VERSION,
+            accounts: Vec::new(),
+            default_rule: Rule::daily_default(),
+            settings: Settings::default_settings(),
+        }
+    }
+
+    /// 新账号 id：`acc_` + 8 位十六进制。
+    #[unconfined]
+    pub fn new_account_id(seed: u32) -> String {
+        let bytes = seed.to_be_bytes();
+        format!("acc_{}", crate::crypto::hex::encode_lower(&bytes))
+    }
+
+    #[unconfined]
+    pub fn account_index(&self, id: &str) -> Option<usize> {
+        let mut i = 0usize;
+        while i < self.accounts.len() {
+            if self.accounts[i].id == id {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[unconfined]
+    pub fn rule_for<'a>(&'a self, account: &'a Account) -> &'a Rule {
+        match &account.rule {
+            Some(r) => r,
+            None => &self.default_rule,
+        }
+    }
+
+    /// 字段合法性（名称、Cookie 非空、规则合法、id 唯一）。
+    #[unconfined]
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version > CONFIG_VERSION {
+            return Err(format!("配置版本 {} 高于程序支持的 {}", self.version, CONFIG_VERSION));
+        }
+        schedule::validate(&self.default_rule)?;
+        let mut ids: Vec<&str> = Vec::new();
+        let mut i = 0usize;
+        while i < self.accounts.len() {
+            let a = &self.accounts[i];
+            if a.name.trim().is_empty() {
+                return Err(format!("第 {} 个账号缺少名称", i + 1));
+            }
+            if !sites::supported(&a.kind) {
+                return Err(format!("账号 {} 的签到类型「{}」暂不支持", a.name, a.kind));
+            }
+            if a.cookie.trim().is_empty() {
+                return Err(format!("账号 {} 缺少 Cookie", a.name));
+            }
+            if ids.contains(&a.id.as_str()) {
+                return Err(format!("账号 id 重复：{}", a.id));
+            }
+            ids.push(&a.id);
+            if let Some(r) = &a.rule {
+                schedule::validate(r).map_err(|e| format!("账号 {} 的规则：{}", a.name, e))?;
+            }
+            i += 1;
+        }
+        if self.settings.listen.is_empty() || self.settings.proxy_host.is_empty() {
+            return Err("监听地址与代理地址不能为空".to_string());
+        }
+        if self.settings.log_keep < 10 || self.settings.log_keep > 100_000 {
+            return Err("记录保留条数须在 10..100000 之间".to_string());
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn to_json(&self) -> Json {
+        let mut root = Json::obj();
+        root.set("version", Json::Int(self.version));
+        let mut accounts = Vec::new();
+        for a in &self.accounts {
+            let mut o = Json::obj();
+            o.set("id", Json::Str(a.id.clone()));
+            o.set("name", Json::Str(a.name.clone()));
+            o.set("kind", Json::Str(a.kind.clone()));
+            o.set("enabled", Json::Bool(a.enabled));
+            o.set("cookie", Json::Str(a.cookie.clone()));
+            o.set("sk", Json::Str(a.sk.clone()));
+            o.set("rule", match &a.rule {
+                Some(r) => rule_to_json(r),
+                None => Json::Null,
+            });
+            o.set("needs_relogin", Json::Bool(a.needs_relogin));
+            accounts.push(o);
+        }
+        root.set("accounts", Json::Arr(accounts));
+        let mut rules = Json::obj();
+        rules.set("default", rule_to_json(&self.default_rule));
+        root.set("rules", rules);
+        let mut s = Json::obj();
+        s.set("listen", Json::Str(self.settings.listen.clone()));
+        s.set("proxy_host", Json::Str(self.settings.proxy_host.clone()));
+        s.set("app_version", Json::Str(self.settings.app_version.clone()));
+        s.set("app_version_rev", Json::Str(self.settings.app_version_rev.clone()));
+        s.set("log_keep", Json::Int(self.settings.log_keep));
+        root.set("settings", s);
+        root
+    }
+
+    #[unconfined]
+    pub fn from_json(v: &Json) -> Result<Config, String> {
+        let mut config = Config::default_config();
+        config.version = v.get("version").and_then(|x| x.as_i64()).unwrap_or(CONFIG_VERSION);
+        config.default_rule = match v.get("rules").and_then(|r| r.get("default")) {
+            Some(r) => rule_from_json(r)?,
+            None => Rule::daily_default(),
+        };
+        if let Some(list) = v.get("accounts").and_then(|x| x.as_arr()) {
+            let mut i = 0usize;
+            while i < list.len() {
+                let a = &list[i];
+                let rule = match a.get("rule") {
+                    Some(Json::Null) | None => None,
+                    Some(r) => Some(rule_from_json(r)?),
+                };
+                config.accounts.push(Account {
+                    id: a.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    name: a.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    kind: a.get("kind").and_then(|x| x.as_str()).unwrap_or(sites::SMZDM).to_string(),
+                    enabled: a.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true),
+                    cookie: a.get("cookie").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    sk: a.get("sk").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    rule,
+                    needs_relogin: a.get("needs_relogin").and_then(|x| x.as_bool()).unwrap_or(false),
+                });
+                i += 1;
+            }
+        }
+        if let Some(s) = v.get("settings") {
+            let d = Settings::default_settings();
+            config.settings = Settings {
+                listen: s.get("listen").and_then(|x| x.as_str()).unwrap_or(&d.listen).to_string(),
+                proxy_host: s.get("proxy_host").and_then(|x| x.as_str()).unwrap_or(&d.proxy_host).to_string(),
+                app_version: s.get("app_version").and_then(|x| x.as_str()).unwrap_or(&d.app_version).to_string(),
+                app_version_rev: s
+                    .get("app_version_rev")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(&d.app_version_rev)
+                    .to_string(),
+                log_keep: s.get("log_keep").and_then(|x| x.as_i64()).unwrap_or(d.log_keep),
+            };
+        }
+        let mut i = 0usize;
+        while i < config.accounts.len() {
+            if config.accounts[i].id.is_empty() {
+                let ib = i.to_le_bytes();
+                let low32 = u32::from_le_bytes([ib[0], ib[1], ib[2], ib[3]]);
+                config.accounts[i].id = Config::new_account_id(low32.wrapping_mul(2_654_435_761));
+            }
+            i += 1;
+        }
+        Ok(config)
+    }
+
+    /// 读取配置；文件不存在时返回默认配置。
+    #[unconfined]
+    pub fn load(path: &str) -> Result<Config, String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default_config()),
+            Err(e) => return Err(format!("读取 {} 失败：{}", path, e)),
+        };
+        let v = json::parse(&text).map_err(|e| format!("{} 不是合法 JSON（位置 {}）：{}", path, e.offset, e.message))?;
+        let config = Config::from_json(&v)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// 原子写入：先写 `.tmp`，再 `rename` 覆盖；文件权限 0600（尽力）。
+    #[unconfined]
+    pub fn save(&self, path: &str) -> Result<(), String> {
+        self.validate()?;
+        let tmp = format!("{}.tmp", path);
+        let text = self.to_json().to_string();
+        std::fs::write(&tmp, text.as_bytes()).map_err(|e| format!("写入 {} 失败：{}", tmp, e))?;
+        set_private(&tmp);
+        std::fs::rename(&tmp, path).map_err(|e| format!("替换 {} 失败：{}", path, e))?;
+        Ok(())
+    }
+}
+
+#[unconfined]
+fn set_private(path: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+#[unconfined]
+pub fn rule_to_json(r: &Rule) -> Json {
+    let mut o = Json::obj();
+    o.set("mode", Json::Str(if r.mode == Mode::Weekly { "weekly".to_string() } else { "daily".to_string() }));
+    o.set("time", Json::Str(format!("{}:{}", time::pad2(r.time_h), time::pad2(r.time_m))));
+    let mut days = Vec::new();
+    let mut i = 0usize;
+    while i < 7 {
+        days.push(Json::Bool(r.weekdays[i]));
+        i += 1;
+    }
+    o.set("weekdays", Json::Arr(days));
+    o.set("tz_offset_minutes", Json::Int(i64::from(r.tz_offset_minutes)));
+    o.set("jitter_minutes", Json::Int(r.jitter_minutes));
+    let mut retry = Json::obj();
+    retry.set("max_attempts", Json::Int(r.retry_max_attempts));
+    let mut backoff = Vec::new();
+    for b in &r.retry_backoff_minutes {
+        backoff.push(Json::Int(*b));
+    }
+    retry.set("backoff_minutes", Json::Arr(backoff));
+    o.set("retry", retry);
+    o.set("stagger_seconds", Json::Arr(vec![Json::Int(r.stagger_seconds.0), Json::Int(r.stagger_seconds.1)]));
+    o.set("catch_up", Json::Bool(r.catch_up));
+    o
+}
+
+#[unconfined]
+pub fn rule_from_json(v: &Json) -> Result<Rule, String> {
+    let mut r = Rule::daily_default();
+    match v.get("mode").and_then(|x| x.as_str()) {
+        Some("daily") | None => r.mode = Mode::Daily,
+        Some("weekly") => r.mode = Mode::Weekly,
+        Some(other) => return Err(format!("未知的规则模式：{}", other)),
+    }
+    match v.get("time").and_then(|x| x.as_str()).and_then(time::parse_hhmm) {
+        Some((h, m)) => {
+            r.time_h = h;
+            r.time_m = m;
+        }
+        None => return Err("时间须为 HH:MM（00:00–23:59）".to_string()),
+    }
+    if let Some(days) = v.get("weekdays").and_then(|x| x.as_arr()) {
+        let mut i = 0usize;
+        while i < 7 {
+            r.weekdays[i] = days.get(i).and_then(|d| d.as_bool()).unwrap_or(false);
+            i += 1;
+        }
+    }
+    let tz = v.get("tz_offset_minutes").and_then(|x| x.as_i64()).unwrap_or(480);
+    let tzb = tz.to_le_bytes();
+    r.tz_offset_minutes = i32::from_le_bytes([tzb[0], tzb[1], tzb[2], tzb[3]]);
+    r.jitter_minutes = v.get("jitter_minutes").and_then(|x| x.as_i64()).unwrap_or(20);
+    if let Some(retry) = v.get("retry") {
+        r.retry_max_attempts = retry.get("max_attempts").and_then(|x| x.as_i64()).unwrap_or(3);
+        r.retry_backoff_minutes = Vec::new();
+        if let Some(list) = retry.get("backoff_minutes").and_then(|x| x.as_arr()) {
+            let mut i = 0usize;
+            while i < list.len() {
+                match list[i].as_i64() {
+                    Some(b) => r.retry_backoff_minutes.push(b),
+                    None => return Err("重试间隔须为整数分钟".to_string()),
+                }
+                i += 1;
+            }
+        }
+    }
+    if let Some(pair) = v.get("stagger_seconds").and_then(|x| x.as_arr()) {
+        r.stagger_seconds = (
+            pair.get(0).and_then(|x| x.as_i64()).unwrap_or(10),
+            pair.get(1).and_then(|x| x.as_i64()).unwrap_or(30),
+        );
+    }
+    r.catch_up = v.get("catch_up").and_then(|x| x.as_bool()).unwrap_or(true);
+    schedule::validate(&r)?;
+    Ok(r)
+}

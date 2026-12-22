@@ -1,0 +1,315 @@
+//! 调度线程：每秒 tick——处理手动队列 → 到期账号 → 网络错误重试；配置变更时重算下一次时间。
+//!
+//! 执行是串行的（一个账号跑完再跑下一个），账号之间随机间隔，避免并发触发风控。
+//! 幂等：同一天已有成功/部分成功记录的账号不再自动执行（手动触发除外）。
+
+use std::sync::Arc;
+
+use crate::runner::{self, Pace};
+use crate::schedule;
+use crate::sites;
+use crate::smzdm::api::{self, Credentials};
+use crate::store::{RunRecord, STATE_FAILED, STATE_NEEDS_RELOGIN, STATE_PARTIAL, STATE_SUCCESS};
+use crate::time;
+use crate::util::rand;
+
+use crate::api::{drop_next_at, drop_retry, AppState, Queued, RetryState};
+
+#[unconfined]
+pub fn run(state: Arc<AppState>) {
+    startup_catch_up(&state);
+    recompute(&state);
+    println!("[sched] 启动，数据目录 {}", state.data_dir);
+    let mut seen_version = state.version.load(std::sync::atomic::Ordering::SeqCst);
+    loop {
+        let now = state.now();
+        let version = state.version.load(std::sync::atomic::Ordering::SeqCst);
+        if version != seen_version {
+            seen_version = version;
+            recompute(&state);
+        }
+
+        let queued = {
+            let mut queue = state.queue.lock();
+            if queue.is_empty() {
+                None
+            } else {
+                Some(queue.remove(0))
+            }
+        };
+        if let Some(q) = queued {
+            run_one(&state, &q.account_id, &q.trigger, q.attempt, false);
+            continue;
+        }
+
+        if let Some((account_id, at)) = due_account(&state, now) {
+            // 先把这一项移走，避免重算/异常时反复触发；run_one 结束会再排下一次。
+            {
+                let mut sched = state.sched.lock();
+                drop_next_at(&mut sched, &account_id);
+                let _ = at;
+            }
+            run_one(&state, &account_id, "schedule", 0, true);
+            continue;
+        }
+
+        if let Some(r) = retry_due(&state, now) {
+            run_one(&state, &r.account_id, "retry", r.attempts, true);
+            continue;
+        }
+
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+/// 今天（规则时区）是否已有成功/部分成功的记录。
+#[unconfined]
+pub fn done_today(state: &Arc<AppState>, account_id: &str, tz: i32, now: i64) -> bool {
+    let today = time::format_date(time::to_local(now, tz).days);
+    let store = state.store.lock();
+    store
+        .latest_for(account_id, &today)
+        .map(|r| r.state == STATE_SUCCESS || r.state == STATE_PARTIAL)
+        .unwrap_or(false)
+}
+
+/// 启动补跑：错过的当日时间且今天没有成功/部分成功记录。
+#[unconfined]
+fn startup_catch_up(state: &Arc<AppState>) {
+    let config = state.config();
+    let now = state.now();
+    for account in &config.accounts {
+        let rule = config.rule_for(account);
+        if !rule.catch_up || !account.enabled || account.needs_relogin {
+            continue;
+        }
+        let local = time::to_local(now, rule.tz_offset_minutes);
+        let scheduled = time::from_local(local.year, local.month, local.day, rule.time_h, rule.time_m, 0, rule.tz_offset_minutes);
+        if now < scheduled {
+            continue;
+        }
+        if !done_today(state, &account.id, rule.tz_offset_minutes, now) {
+            println!("[sched] {} 错过今日 {}，补跑", account.name, time::format_date(local.days));
+            state.queue.lock().push(Queued { account_id: account.id.clone(), trigger: "catch_up".to_string(), attempt: 0 });
+        }
+    }
+}
+
+/// 重算所有账号的下一次执行时间（含随机抖动）。
+/// 已经到期（`at <= now`）的账号保留原时间，保证它仍会立即执行；其余按当前规则重新计算。
+#[unconfined]
+pub fn recompute(state: &Arc<AppState>) {
+    let config = state.config();
+    let now = state.now();
+    let mut sched = state.sched.lock();
+    let old = sched.next_at.clone();
+    sched.next_at.clear();
+    for account in &config.accounts {
+        if !account.enabled || account.needs_relogin || !sites::supported(&account.kind) {
+            continue;
+        }
+        let mut kept = false;
+        for (id, at) in old.iter() {
+            if id == &account.id && *at <= now {
+                sched.next_at.push((account.id.clone(), *at));
+                kept = true;
+                break;
+            }
+        }
+        if kept {
+            continue;
+        }
+        let rule = config.rule_for(account);
+        match schedule::next_run(rule, now) {
+            Some(t) => {
+                let (lo, hi) = schedule::jitter_range_seconds(rule);
+                sched.next_at.push((account.id.clone(), t.wrapping_add(rand::random_in_range(lo, hi))));
+            }
+            None => println!("[sched] 账号 {} 的规则非法，已跳过", account.name),
+        }
+    }
+}
+
+/// 为某账号安排（或重排）下一次执行时间。
+#[unconfined]
+pub fn schedule_next(state: &Arc<AppState>, account_id: &str) {
+    let config = state.config();
+    let account = config.account_index(account_id).and_then(|i| config.accounts.get(i));
+    let account = match account {
+        Some(a) => a,
+        None => return,
+    };
+    let mut sched = state.sched.lock();
+    drop_next_at(&mut sched, account_id);
+    if !account.enabled || account.needs_relogin || !sites::supported(&account.kind) {
+        return;
+    }
+    let rule = config.rule_for(account);
+    if let Some(t) = schedule::next_run(rule, state.now()) {
+        let (lo, hi) = schedule::jitter_range_seconds(rule);
+        sched.next_at.push((account_id.to_string(), t.wrapping_add(rand::random_in_range(lo, hi))));
+    }
+}
+
+#[unconfined]
+pub fn due_account(state: &Arc<AppState>, now: i64) -> Option<(String, i64)> {
+    let sched = state.sched.lock();
+    let config = state.config.lock();
+    for (id, at) in &sched.next_at {
+        if now >= *at {
+            if let Some(index) = config.account_index(id) {
+                if let Some(account) = config.accounts.get(index) {
+                    if account.enabled && !account.needs_relogin {
+                        return Some((id.clone(), *at));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[unconfined]
+pub fn retry_due(state: &Arc<AppState>, now: i64) -> Option<RetryState> {
+    let mut sched = state.sched.lock();
+    let mut found: Option<usize> = None;
+    let mut i = 0usize;
+    while i < sched.retry.len() {
+        if now >= sched.retry[i].at {
+            found = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    match found {
+        Some(i) => Some(sched.retry.remove(i)),
+        None => None,
+    }
+}
+
+/// 持久化运行记录，并按结果更新账号的登录态标记。
+#[unconfined]
+pub fn persist_outcome(state: &Arc<AppState>, account_id: &str, record: &RunRecord) {
+    let mut store = state.store.lock();
+    // 连续两次在第一步就拿到 11111（值得买对无效登录态的固定回应）→ 判定 Cookie 失效。
+    let repeated_11111 = record.state == STATE_FAILED
+        && record.steps.len() == 1
+        && record.steps[0].name == "show_view"
+        && record.summary.contains("11111")
+        && store
+            .records
+            .iter()
+            .filter(|r| r.account_id == account_id && r.id != record.id)
+            .nth(0)
+            .map(|r| r.state == STATE_FAILED && r.summary.contains("11111"))
+            .unwrap_or(false);
+    if let Err(e) = store.append(record) {
+        println!("[run] 写入运行记录失败：{}", e);
+    }
+    drop(store);
+    let needs = record.state == STATE_NEEDS_RELOGIN || repeated_11111;
+    let ok = record.state == STATE_SUCCESS || record.state == STATE_PARTIAL;
+    let config = state.config();
+    let account = config.account_index(account_id).and_then(|i| config.accounts.get(i));
+    let current = account.map(|a| a.needs_relogin).unwrap_or(false);
+    if (needs && !current) || (ok && current) {
+        if repeated_11111 && record.state != STATE_NEEDS_RELOGIN {
+            println!("[sched] 连续两次登录态无效（11111），标记为需重新登录");
+        }
+        let _ = state.account_mut(account_id, |a| {
+            a.needs_relogin = needs;
+            Ok(())
+        });
+    }
+}
+
+/// 网络错误的重试安排：`attempt` 为本次是第几次尝试（首次为 1）。
+#[unconfined]
+pub fn arrange_retry(state: &Arc<AppState>, account_id: &str, attempt: i64) {
+    let config = state.config();
+    let rule = config
+        .account_index(account_id)
+        .and_then(|i| config.accounts.get(i))
+        .map(|a| config.rule_for(a).clone());
+    let rule = match rule {
+        Some(r) => r,
+        None => return,
+    };
+    let mut sched = state.sched.lock();
+    drop_retry(&mut sched, account_id);
+    if attempt < rule.retry_max_attempts && !rule.retry_backoff_minutes.is_empty() {
+        let idx = usize::try_from(attempt.wrapping_sub(1)).unwrap().min(rule.retry_backoff_minutes.len().saturating_sub(1));
+        let backoff = rule.retry_backoff_minutes[idx];
+        sched.retry.push(RetryState {
+            account_id: account_id.to_string(),
+            attempts: attempt.wrapping_add(1),
+            at: state.now().wrapping_add(backoff.wrapping_mul(60)),
+        });
+        println!("[sched] 网络错误，第 {} 次尝试将在 {} 分钟后进行", attempt + 1, backoff);
+    } else {
+        println!("[sched] 网络错误，已达最大尝试次数 {}", rule.retry_max_attempts);
+    }
+}
+
+#[unconfined]
+pub fn run_one(state: &Arc<AppState>, account_id: &str, trigger: &str, attempt: i64, stagger: bool) {
+    let config = state.config();
+    let account = match config.account_index(account_id).and_then(|i| config.accounts.get(i)) {
+        Some(a) => a.clone(),
+        None => return,
+    };
+    if !sites::supported(&account.kind) {
+        println!("[sched] {} 的签到类型「{}」暂不支持，跳过", account.name, account.kind);
+        return;
+    }
+    let rule = config.rule_for(&account).clone();
+    let tz = rule.tz_offset_minutes;
+    let started = state.now();
+
+    // 幂等：非手动触发且今天已成功 → 跳过
+    if trigger != "manual" && done_today(state, account_id, tz, started) {
+        println!("[sched] {} 今日已完成，跳过（{}）", account.name, trigger);
+        schedule_next(state, account_id);
+        return;
+    }
+
+    println!("[run] {} 开始（{}{}）", account.name, trigger, if attempt > 0 { format!("，第 {} 次尝试", attempt) } else { String::new() });
+
+    // 先登记一条 running 记录，让页面能看到进度。
+    let date = time::format_date(time::to_local(started, tz).days);
+    let r = rand::random_u32();
+    let rb = r.to_be_bytes();
+    let run_id = format!(
+        "run_{}_{}",
+        started,
+        crate::crypto::hex::encode_lower(&rb)
+    );
+    let running = RunRecord::new(&run_id, &account.id, &account.name, &account.kind, trigger, &date, started);
+    state.store.lock().remember(running);
+
+    let client = api::ApiClient::new(&config.settings.proxy_host, &config.settings.app_version, &config.settings.app_version_rev);
+    let creds: Credentials = api::prepare_credentials(&account.cookie, &account.sk, &config.settings.app_version, &config.settings.app_version_rev);
+    let outcome = runner::execute(&creds, &account.id, &account.name, &account.kind, trigger, &client, Pace { fast: false }, tz, &run_id);
+    let record = outcome.record;
+    println!("[run] {} 结束：{} {}", account.name, record.state, record.summary);
+
+    persist_outcome(state, &account.id, &record);
+
+    if outcome.network_error {
+        arrange_retry(state, &account.id, if attempt > 0 { attempt } else { 1 });
+    } else {
+        let mut sched = state.sched.lock();
+        drop_retry(&mut sched, &account.id);
+    }
+
+    schedule_next(state, &account.id);
+
+    // 账号之间的随机间隔
+    if stagger {
+        let (lo, hi) = rule.stagger_seconds;
+        let secs = rand::random_in_range(lo, hi);
+        if secs > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(u64::try_from(secs).unwrap()));
+        }
+    }
+}

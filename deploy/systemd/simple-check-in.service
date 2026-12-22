@@ -1,0 +1,33 @@
+# 非 Docker 部署模板（systemd）。
+#
+# 安装：
+#   install -m 0755 simple_check_in /usr/local/bin/simple_check-in
+#   useradd --system --home-dir /var/lib/simple-check-in --shell /usr/sbin/nologin simple-check-in
+#   install -d -o simple-check-in -m 0700 /var/lib/simple-check-in
+#   cp deploy/systemd/simple-check-in.service /etc/systemd/system/
+#   systemctl enable --now simple-check-in
+# nginx 配置见 deploy/nginx/conf.d/checkin.conf（去掉 allow/deny 中的 127.0.0.1 规则按需调整）。
+
+[Unit]
+Description=simple-check-in (什么值得买自动签到)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=simple-check-in
+Group=simple-check-in
+WorkingDirectory=/var/lib/simple-check-in
+ExecStart=/usr/local/bin/simple-check-in serve --data-dir /var/lib/simple-check-in
+Restart=always
+RestartSec=5
+# 安全加固
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/simple-check-in
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,31 @@
+//! 什么值得买 App 端签到协议（依据 hex-ci/smzdm_script 的 bot.js 与 smzdm_checkin.js 整理）。
+//!
+//! - `sign`：表单公共参数与 `sign` 签名（MD5）
+//! - `cookie`：Cookie 解析与"模拟 App"重建
+//! - `sk`：设备签名 `sk` 的生成/反解与 `device_rid`
+//! - `api`：五个接口的请求封装（依赖 http 客户端）
+//! - `model`：响应 JSON 的字段提取
+//!
+//! 纯函数为主，便于测试与日后加契约。
+
+pub mod api;
+pub mod cookie;
+pub mod model;
+pub mod sign;
+pub mod sk;
+
+/// App 版本（请求头 UA、表单 `v`、Cookie `v` 都用它），可在设置中覆盖。
+pub const APP_VERSION: &str = "11.1.98";
+pub const APP_VERSION_REV: &str = "1198";
+
+/// 值得买业务域名（经 nginx 出网代理，前缀见 settings.egress_base）。
+pub const USER_API_HOST: &str = "user-api.smzdm.com";
+pub const APP_API_HOST: &str = "app-api.smzdm.com";
+
+/// App 端 User-Agent。
+pub fn user_agent(app_version: &str, rev: &str) -> String {
+    format!(
+        "smzdm_android_V{} rv:{} (Redmi Note 3;Android10.0;zh)smzdmapp",
+        app_version, rev
+    )
+}

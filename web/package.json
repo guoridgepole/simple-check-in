@@ -1,0 +1,20 @@
+{
+  "name": "simple-check-in-web",
+  "version": "0.1.0",
+  "private": true,
+  "description": "simple-check-in Web 管理界面（TypeScript + esbuild）",
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "dev": "node scripts/dev.mjs",
+    "typecheck": "tsc --noEmit",
+    "mock": "node mock/server.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.3"
+  }
+}

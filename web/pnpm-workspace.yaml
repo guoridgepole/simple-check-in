@@ -1,0 +1,3 @@
+# pnpm 配置（pnpm ≥ 10 从此文件读取）；允许 esbuild 安装脚本运行。
+allowBuilds:
+  esbuild: true

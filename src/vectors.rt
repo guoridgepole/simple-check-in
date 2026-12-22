@@ -1,0 +1,209 @@
+//! 由 tools/gen-crypto-vectors.mjs 生成，勿手改。
+
+/// 测试向量（JSON），内容与 tests/vectors/crypto.json 相同。
+pub const CRYPTO_VECTORS_JSON: &str = r#"{
+  "note": "Rattle 的 md5/sha256/des-ecb/base64/hex 实现必须与这些向量逐字节一致。生成：node tools/gen-crypto-vectors.mjs",
+  "md5": [
+    {
+      "input": "",
+      "hex": "d41d8cd98f00b204e9800998ecf8427e"
+    },
+    {
+      "input": "abc",
+      "hex": "900150983cd24fb0d6963f7d28e17f72"
+    },
+    {
+      "input": "The quick brown fox jumps over the lazy dog",
+      "hex": "9e107d9d372bb6826bd81d3542a419d6"
+    },
+    {
+      "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "hex": "cabe45dcc9ae5b66ba86600cca6b8ba8"
+    }
+  ],
+  "sha256": [
+    {
+      "input": "",
+      "hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "input": "abc",
+      "hex": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    },
+    {
+      "input": "The quick brown fox jumps over the lazy dog",
+      "hex": "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592"
+    },
+    {
+      "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "hex": "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
+    }
+  ],
+  "base64": [
+    {
+      "input_utf8": "",
+      "b64": ""
+    },
+    {
+      "input_utf8": "f",
+      "b64": "Zg=="
+    },
+    {
+      "input_utf8": "fo",
+      "b64": "Zm8="
+    },
+    {
+      "input_utf8": "foo",
+      "b64": "Zm9v"
+    },
+    {
+      "input_utf8": "foob",
+      "b64": "Zm9vYg=="
+    },
+    {
+      "input_utf8": "fooba",
+      "b64": "Zm9vYmE="
+    },
+    {
+      "input_utf8": "foobar",
+      "b64": "Zm9vYmFy"
+    },
+    {
+      "input_utf8": "中文测试",
+      "b64": "5Lit5paH5rWL6K+V"
+    }
+  ],
+  "des_ecb_pkcs7": [
+    {
+      "key": "geZm53XA",
+      "plain": "12345678",
+      "cipher_hex": "bdd0009e40f225a9832e2393455d5681",
+      "round_trip_ok": false
+    },
+    {
+      "key": "geZm53XA",
+      "plain": "12345678yyyyyyy",
+      "cipher_hex": "bdd0009e40f225a96ab3ed8a0acf75ea",
+      "round_trip_ok": false
+    },
+    {
+      "key": "geZm53XA",
+      "plain": "12345678zzzzzzzz",
+      "cipher_hex": "bdd0009e40f225a93e6f946b386d7a68832e2393455d5681",
+      "round_trip_ok": false
+    },
+    {
+      "key": "geZm53XA",
+      "plain": "12345678wwwwwwwwwwwwwwwwwwwwwwww",
+      "cipher_hex": "bdd0009e40f225a9e423fe0ab7af2e04e423fe0ab7af2e04e423fe0ab7af2e04832e2393455d5681",
+      "round_trip_ok": false
+    }
+  ],
+  "device": [
+    {
+      "userId": "12345678",
+      "deviceId": "Jh3f7KoOQEcrgYqyrWYd66bNlLeqp4jg",
+      "device_rid_md5": "b29a93021b62702e4eccbbefb886a234",
+      "sk": "vdAAnkDyJanAZSY+7Lwb7hwldk2ZjFxoikFBYF38MXz0NJGeFIwPKYMuI5NFXVaB",
+      "sk_decodes_device": true
+    },
+    {
+      "userId": "10000001",
+      "deviceId": "e1GX1lPUfyAY6r7lqXi1dYQpQuqe1RwM",
+      "device_rid_md5": "6cde6c204d921fd1f8dde14a9fcd0d37",
+      "sk": "cR2Jwu6u2q1h5uYR4ZxGx28Mifhehat77IvvxCGSbwdqbBNRSn+Aw4MuI5NFXVaB",
+      "sk_decodes_device": true
+    },
+    {
+      "userId": "1",
+      "deviceId": "WEAcsA3kXwSYti6WxAi8xFnCcWgHEKdI",
+      "device_rid_md5": "6d88367d941fd436bc14acee770b36e5",
+      "sk": "QoKg8CPSOBeZ2feHCj1t9o5gdamHaHayxZBc3mkW7xjd5lOdwXtHhg==",
+      "sk_decodes_device": true
+    }
+  ],
+  "form_sign": [
+    {
+      "label": "checkin",
+      "data": {
+        "weixin": 1,
+        "basic_v": 0,
+        "f": "android",
+        "v": "11.1.98",
+        "time": "1767500000000",
+        "zhuanzai_ab": "",
+        "touchstone_event": "",
+        "sk": "SK_PLACEHOLDER",
+        "token": "TOKEN_PLACEHOLDER",
+        "captcha": ""
+      },
+      "signData": "basic_v=0&f=android&sk=SK_PLACEHOLDER&time=1767500000000&token=TOKEN_PLACEHOLDER&v=11.1.98&weixin=1",
+      "sign": "D779FF3BDF166C7F710B6F2C30B12CF2"
+    },
+    {
+      "label": "show_view_v2",
+      "data": {
+        "weixin": 1,
+        "basic_v": 0,
+        "f": "android",
+        "v": "11.1.98",
+        "time": "1767500000000",
+        "zhuanzai_ab": ""
+      },
+      "signData": "basic_v=0&f=android&time=1767500000000&v=11.1.98&weixin=1",
+      "sign": "DA5E3EB52AA9E85A0E561A8336965661"
+    },
+    {
+      "label": "vip",
+      "data": {
+        "weixin": 1,
+        "basic_v": 0,
+        "f": "android",
+        "v": "11.1.98",
+        "time": "1734931200000",
+        "zhuanzai_ab": "",
+        "token": "TOKEN_PLACEHOLDER",
+        "create_center_view": ""
+      },
+      "signData": "basic_v=0&f=android&time=1734931200000&token=TOKEN_PLACEHOLDER&v=11.1.98&weixin=1",
+      "sign": "38DA9241511B4B50D8E272F2D697055D"
+    }
+  ],
+  "random": [
+    {
+      "len": 16,
+      "hex": "e44eed100777cb6b8c0422f903d557b1",
+      "md5": "5dd9bb94f182d9a24d66a6b144c83983",
+      "sha256": "30d4935734486d796df238e154b42ee5b3eb66aa497a55ddabf44fe653b31d6a",
+      "b64": "5E7tEAd3y2uMBCL5A9VXsQ=="
+    },
+    {
+      "len": 23,
+      "hex": "6eafa93c9cb18009de84abd2c2c4d18a723b9f8a12128d",
+      "md5": "613345631fdd22b1696ccfdb7b7be6fa",
+      "sha256": "c2fac1a03f43281800ca76eb7e4564582581f34e8528b0b6b7af42e31aecec3a",
+      "b64": "bq+pPJyxgAnehKvSwsTRinI7n4oSEo0="
+    },
+    {
+      "len": 30,
+      "hex": "d6c8678da305c3d1d93c5d9f55889f100a9ea70a9818d660017851e6cd1c",
+      "md5": "c194aeb71d4c124cf47a5c6c7e91c8d1",
+      "sha256": "0aca1d13a2a7a8a79b3f21c4c60e158521e6c879fd0c2070a31b87357ba16d6c",
+      "b64": "1shnjaMFw9HZPF2fVYifEAqepwqYGNZgAXhR5s0c"
+    },
+    {
+      "len": 37,
+      "hex": "6febd62f1c56a127c804fd92a2338622a77c33afc0deacf218052f8e28584b2eeb10f8b4bb",
+      "md5": "70b523ec80de52ffb736ce81ba41df41",
+      "sha256": "2158ea4049b35d58ec04ade1291774238cf1a953e3ebef7c7e1d992137de9244",
+      "b64": "b+vWLxxWoSfIBP2SojOGIqd8M6/A3qzyGAUvjihYSy7rEPi0uw=="
+    },
+    {
+      "len": 44,
+      "hex": "4eec4b1e9946813e3ea5ecf42e1418b8351b58a6c04c7a788dae7f6eb2ab61bb81cd598ccdb14524b1a5cf44",
+      "md5": "2590fb1feaf7d097f14c64144ee99be3",
+      "sha256": "7e60fe5c95f0721621459f30f2fac94ee92c34a2097f4af4e18ea9cf82483de9",
+      "b64": "TuxLHplGgT4+pez0LhQYuDUbWKbATHp4ja5/brKrYbuBzVmMzbFFJLGlz0Q="
+    }
+  ]
+}"#;

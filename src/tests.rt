@@ -1,0 +1,210 @@
+//! crate 内单元测试：Rattle 用 `rattle_test` 运行，测试函数同样会被验证构建证明。
+//!
+//! 向量来自 `src/vectors.rt`（与 tests/vectors/crypto.json 同源，Node/OpenSSL/CryptoJS 三方一致）。
+
+use crate::crypto::{base64, des, hex, md5, sha256};
+use crate::json::{self, Json};
+use crate::schedule;
+use crate::smzdm::{cookie, model, sign, sk};
+use crate::time;
+use crate::util::httpdate;
+use crate::vectors::CRYPTO_VECTORS_JSON;
+
+fn vectors() -> Json {
+    json::parse(CRYPTO_VECTORS_JSON).expect("vectors json")
+}
+
+#[test]
+fn md5_sha256_vectors() {
+    let v = vectors();
+    for row in v.get("md5").and_then(|x| x.as_arr()).expect("md5") {
+        let input = row.get("input").and_then(|x| x.as_str()).unwrap_or("").as_bytes();
+        assert_eq!(hex::encode_lower(&md5::md5(input)), row.get("hex").and_then(|x| x.as_str()).unwrap_or(""));
+    }
+    for row in v.get("sha256").and_then(|x| x.as_arr()).expect("sha256") {
+        let input = row.get("input").and_then(|x| x.as_str()).unwrap_or("").as_bytes();
+        assert_eq!(hex::encode_lower(&sha256::sha256(input)), row.get("hex").and_then(|x| x.as_str()).unwrap_or(""));
+    }
+}
+
+#[test]
+fn base64_and_hex() {
+    let v = vectors();
+    for row in v.get("base64").and_then(|x| x.as_arr()).expect("base64") {
+        let input = row.get("input_utf8").and_then(|x| x.as_str()).unwrap_or("").as_bytes();
+        let expected = row.get("b64").and_then(|x| x.as_str()).unwrap_or("");
+        assert_eq!(base64::encode(input), expected);
+        assert_eq!(base64::decode(expected).as_deref(), Some(input));
+    }
+    assert_eq!(base64::decode("aGVsbG8=\n").as_deref(), Some(b"hello".as_slice()));
+    assert_eq!(base64::decode("aGVs*lo="), None);
+    assert_eq!(base64::decode("abcde"), None);
+    assert_eq!(hex::encode_upper(&[0xde, 0xad, 0xbe, 0xef]), "DEADBEEF");
+    assert_eq!(hex::decode("deadBEEF").as_deref(), Some([0xde, 0xad, 0xbe, 0xef].as_slice()));
+    assert_eq!(hex::decode("zz"), None);
+}
+
+#[test]
+fn des_ecb_vectors() {
+    let v = vectors();
+    for row in v.get("des_ecb_pkcs7").and_then(|x| x.as_arr()).expect("des") {
+        let key_text = row.get("key").and_then(|x| x.as_str()).unwrap_or("");
+        let key_bytes = key_text.as_bytes();
+        assert_eq!(key_bytes.len(), 8);
+        let key: [u8; 8] = [
+            key_bytes[0], key_bytes[1], key_bytes[2], key_bytes[3], key_bytes[4], key_bytes[5], key_bytes[6], key_bytes[7],
+        ];
+        let plain = row.get("plain").and_then(|x| x.as_str()).unwrap_or("").as_bytes();
+        let cipher = hex::decode(row.get("cipher_hex").and_then(|x| x.as_str()).unwrap_or("")).unwrap();
+        assert_eq!(des::encrypt_ecb_pkcs7(&key, plain), cipher);
+        assert_eq!(des::decrypt_ecb_pkcs7(&key, &cipher).as_deref(), Some(plain));
+    }
+    assert_eq!(des::encrypt_ecb_pkcs7(b"geZm53XA", b"").len(), 8);
+    assert_eq!(des::decrypt_ecb_pkcs7(b"geZm53XA", &[0u8; 7]), None);
+}
+
+#[test]
+fn device_and_sk_vectors() {
+    let v = vectors();
+    for row in v.get("device").and_then(|x| x.as_arr()).expect("device") {
+        let user_id = row.get("userId").and_then(|x| x.as_str()).unwrap_or("");
+        let device_id = sk::device_id_for(user_id);
+        assert_eq!(device_id, row.get("deviceId").and_then(|x| x.as_str()).unwrap_or(""));
+        assert_eq!(sk::device_rid(&device_id), row.get("device_rid_md5").and_then(|x| x.as_str()).unwrap_or(""));
+        let expected_sk = row.get("sk").and_then(|x| x.as_str()).unwrap_or("");
+        assert_eq!(sk::make_sk(user_id, &device_id), expected_sk);
+        assert_eq!(sk::decode_sk_device(expected_sk, user_id).as_deref(), Some(device_id.as_str()));
+        assert_eq!(sk::decode_sk_device(expected_sk, "other"), None);
+    }
+}
+
+#[test]
+fn form_sign_vectors() {
+    let v = vectors();
+    let rows = v.get("form_sign").and_then(|x| x.as_arr()).expect("form_sign");
+    let forms: Vec<Vec<(&str, &str)>> = vec![
+        vec![("touchstone_event", ""), ("sk", "SK_PLACEHOLDER"), ("token", "TOKEN_PLACEHOLDER"), ("captcha", "")],
+        vec![],
+        vec![("token", "TOKEN_PLACEHOLDER"), ("create_center_view", "")],
+    ];
+    assert_eq!(rows.len(), forms.len());
+    for i in 0..rows.len() {
+        let row = &rows[i];
+        let time_text = row.get("data").and_then(|d| d.get("time")).and_then(|t| t.as_str()).unwrap_or("");
+        let cut = time_text.len().saturating_sub(3);
+        let secs: i64 = time_text.get(..cut).unwrap_or("").parse().expect("time");
+        let mut form = sign::build_form(&forms[i], "11.1.98", secs.wrapping_mul(1000));
+        let expected_sign = row.get("sign").and_then(|x| x.as_str()).unwrap_or("");
+        assert_eq!(form.sign(), expected_sign, "sign of row {}", i);
+        form.push_sign();
+        assert!(form.to_urlencoded().ends_with(&format!("&sign={}", expected_sign)));
+    }
+    assert_eq!(sign::request_key(0, 1_767_500_000), "100000001767500000");
+    assert_eq!(sign::request_key(89_999_999, 5), "999999995");
+}
+
+#[test]
+fn cookie_rebuild() {
+    let raw = "  sess=abcDEF; smzdm_id=10000001; device_rid=xyz; iPhone_platform=1; smzdm_version=9.9; device_name=Pad; v=0  ";
+    let out = cookie::rebuild_android(raw, "11.1.98", "1198");
+    assert_eq!(cookie::get_value(&out, "v").as_deref(), Some("11.1.98"));
+    assert_eq!(cookie::get_value(&out, "device_system_version").as_deref(), Some("10.0"));
+    assert_eq!(cookie::get_value(&out, "f").as_deref(), Some("android"));
+    assert_eq!(cookie::get_value(&out, "device_type").as_deref(), Some(""));
+    assert!(!cookie::has(&out, "smzdm_version"));
+    assert!(!cookie::has(&out, "device_name"));
+    assert!(cookie::has(&out, "Android_platform"));
+    assert_eq!(cookie::token(&out).as_deref(), Some("abcDEF"));
+    assert_eq!(cookie::user_id(&out).as_deref(), Some("10000001"));
+    assert_eq!(cookie::user_id("smzdm_id=0"), None);
+    let check = cookie::check("sess=a");
+    assert_eq!(check.missing_required, vec!["device_rid".to_string()]);
+    assert_eq!(check.missing_device_group.len(), 2);
+}
+
+#[test]
+fn time_and_schedule() {
+    assert_eq!(time::days_from_civil(1970, 1, 1), 0);
+    assert_eq!(time::civil_from_days(0), (1970, 1, 1));
+    assert_eq!(time::days_from_civil(2000, 2, 29), 11016);
+    assert_eq!(time::civil_from_days(11016), (2000, 2, 29));
+    assert_eq!(time::civil_from_days(-1), (1969, 12, 31));
+    assert_eq!(time::weekday(0), 4);
+    assert_eq!(time::format_local(time::from_local(2026, 12, 22, 18, 30, 0, 480), 480), "2026-12-22 18:30:00");
+    assert_eq!(time::parse_date("2026-02-29"), None);
+    assert_eq!(time::parse_date("2024-02-29"), Some((2024, 2, 29)));
+    assert_eq!(time::parse_hhmm("09:10"), Some((9, 10)));
+
+    let rule = schedule::Rule::daily_default(); // 09:10 +08:00
+    let now = time::from_local(2026, 12, 22, 8, 0, 0, 480);
+    let today = time::from_local(2026, 12, 22, 9, 10, 0, 480);
+    let tomorrow = time::from_local(2026, 12, 23, 9, 10, 0, 480);
+    assert_eq!(schedule::next_run(&rule, now), Some(today));
+    assert_eq!(schedule::next_run(&rule, today), Some(tomorrow), "恰好到点 → 下一次");
+    assert_eq!(schedule::next_run(&rule, today.wrapping_add(1)), Some(tomorrow));
+    let runs = schedule::next_runs(&rule, now, 3);
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[1].wrapping_sub(runs[0]), 86400);
+    let mut weekly = rule.clone();
+    weekly.mode = schedule::Mode::Weekly;
+    weekly.weekdays = [false, true, false, true, false, false, false];
+    assert_eq!(schedule::next_run(&weekly, now), Some(time::from_local(2026, 12, 23, 9, 10, 0, 480)));
+    let mut bad = rule.clone();
+    bad.time_h = 24;
+    assert_eq!(schedule::next_run(&bad, now), None);
+    assert!(schedule::validate(&bad).is_err());
+    assert_eq!(httpdate::parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+    assert_eq!(httpdate::parse_http_date("Tue, 22 Dec 2026 10:10:26 PST"), None);
+}
+
+#[test]
+fn json_round_trip_and_garbage() {
+    let text = r#"{"error_code":-1,"error_msg":"Sign time out of data","smzdm_id":"0","s":"","data":[],"nested":{"b":true,"n":null,"f":1.5,"u":"中文😀","esc":"a\"b\\c\n"}}"#;
+    let v = json::parse(text).expect("parse");
+    assert_eq!(v.get("error_code").and_then(|x| x.as_i64_lenient()), Some(-1));
+    assert_eq!(v.get("nested").and_then(|x| x.get("u")).and_then(|x| x.as_str()), Some("中文😀"));
+    let again = json::parse(&v.to_string()).expect("re-parse");
+    assert_eq!(v, again);
+    for bad in ["", "{", "}", "[", "]", "{\"a\":}", "{\"a\":1,}", "[1,]", "\"abc", "\"\\q\"", "\"\\ud800\"", "-", "1.", "tru", "nulx", "{\"a\":1}x", "1e999"].iter() {
+        let _ = json::parse(bad);
+    }
+    // 确定性伪随机输入：绝不 panic
+    let alphabet: &[u8] = b"{}[]\":,0123456789-.eEtruefalsn \\u";
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut n = 0usize;
+    while n < 1000 {
+        let len = (seed % 40) as usize;
+        let mut s = String::new();
+        let mut i = 0usize;
+        while i < len {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s.push(alphabet[((seed >> 33) as usize) % alphabet.len()] as char);
+            i += 1;
+        }
+        let _ = json::parse(&s);
+        n += 1;
+    }
+    let deep = format!("{}{}", "[".repeat(100), "]".repeat(100));
+    assert!(json::parse(&deep).is_err());
+}
+
+#[test]
+fn real_checkin_response_shape() {
+    // 重复签到的响应形状：error_code=0 + error_msg=已签到，字段直接在 data 下且为字符串（数值为测试样例）。
+    let raw = r#"{"error_code":"0","error_msg":"\u5df2\u7b7e\u5230","smzdm_id":"0","s":"x","data":{"cpadd":"0","daily_num":"5","cpoints":"10","cexperience":"20","cgold":"30","cprestige":"0","rank":"9","cards":"2","can_contract":"0","is_signed_today":"1","pre_re_silver":"40"}}"#;
+    let v = json::parse(raw).unwrap();
+    assert!(model::is_success(&v));
+    assert!(model::is_signed_today(&v));
+    assert_eq!(model::error_msg(&v), "已签到");
+    assert_eq!(
+        model::checkin_result(&v),
+        Some(model::CheckinResult { daily_num: 5, cgold: 30, silver: 40, cards: 2 })
+    );
+    // 卡片：连续天数在 rows[].cell_data.checkin_num
+    let card = json::parse(
+        r#"{"error_code":"0","data":{"rows":[{"cell_type":"31017","cell_title":"连续签到","cell_data":{"checkin_pack":[],"checkin_num":"5","checkin_continue":{"extra_days":[{"title":"第5天","has_reward":"0"}],"continue_checkin_reward_show":false}}}],"base":{}}}"#,
+    )
+    .unwrap();
+    assert_eq!(model::card_checkin_days(&card), Some(5));
+    assert!(!model::continue_reward_shown(&card));
+}

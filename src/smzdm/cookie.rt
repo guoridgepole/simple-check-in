@@ -1,0 +1,181 @@
+//! Cookie 解析与"模拟 App"重建（与 bot.js 中 SmzdmBot 的处理一致）。
+//!
+//! 以有序 `(name, value)` 列表表示，避免正则；字段名比较不区分大小写（脚本的正则都带 `i` 标志）。
+
+/// 按 `;` 切分、去首尾空白、以第一个 `=` 分割；没有 `=` 的片段忽略。
+#[never_panics]
+pub fn parse(cookie: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    let mut rest = cookie;
+    loop {
+        let (part, next) = match rest.find(';') {
+            Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
+            None => (rest, None),
+        };
+        let trimmed = part.trim();
+        if let Some(eq) = trimmed.find('=') {
+            pairs.push((
+                trimmed[..eq].trim().to_string(),
+                trimmed[eq + 1..].trim().to_string(),
+            ));
+        }
+        match next {
+            Some(n) => rest = n,
+            None => break,
+        }
+    }
+    pairs
+}
+
+#[never_panics]
+fn eq_name(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+/// 序列化为 `name=value; name=value`。
+#[never_panics]
+pub fn to_string(pairs: &[(String, String)]) -> String {
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < pairs.len() {
+        if i > 0 {
+            out.push_str("; ");
+        }
+        out.push_str(&pairs[i].0);
+        out.push('=');
+        out.push_str(&pairs[i].1);
+        i += 1;
+    }
+    out
+}
+
+/// 第一个同名（不区分大小写）字段的值。
+#[never_panics]
+pub fn get_value(cookie: &str, name: &str) -> Option<String> {
+    let pairs = parse(cookie);
+    let mut i = 0usize;
+    while i < pairs.len() {
+        if eq_name(&pairs[i].0, name) {
+            return Some(pairs[i].1.clone());
+        }
+        i += 1;
+    }
+    None
+}
+
+#[never_panics]
+pub fn has(cookie: &str, name: &str) -> bool {
+    get_value(cookie, name).is_some()
+}
+
+/// 覆盖所有同名字段；不存在则追加。值为空也覆盖/追加。
+#[never_panics]
+pub fn set(pairs: &mut Vec<(String, String)>, name: &str, value: &str) {
+    let mut found = false;
+    let mut i = 0usize;
+    while i < pairs.len() {
+        if eq_name(&pairs[i].0, name) {
+            pairs[i].1 = value.to_string();
+            found = true;
+        }
+        i += 1;
+    }
+    if !found {
+        pairs.push((name.to_string(), value.to_string()));
+    }
+}
+
+/// 仅在不存在时追加（值为空也是 App 的合法字段）。
+#[never_panics]
+pub fn add_if_absent(pairs: &mut Vec<(String, String)>, name: &str, value: &str) {
+    let mut i = 0usize;
+    while i < pairs.len() {
+        if eq_name(&pairs[i].0, name) {
+            return;
+        }
+        i += 1;
+    }
+    pairs.push((name.to_string(), value.to_string()));
+}
+
+/// 删除所有同名字段。
+#[never_panics]
+pub fn remove(pairs: &mut Vec<(String, String)>, name: &str) {
+    let mut kept = Vec::with_capacity(pairs.len());
+    let mut i = 0usize;
+    while i < pairs.len() {
+        if !eq_name(&pairs[i].0, name) {
+            kept.push(pairs[i].clone());
+        }
+        i += 1;
+    }
+    *pairs = kept;
+}
+
+/// 把抓包得到的 Cookie 改写成 App 会发送的样子。
+#[never_panics]
+pub fn rebuild_android(cookie: &str, app_version: &str, app_version_rev: &str) -> String {
+    let trimmed = cookie.trim();
+    // 脚本只替换第一处 iphone / iPhone。
+    let replaced = trimmed.replace("iphone", "android").replace("iPhone", "Android");
+    let mut pairs = parse(&replaced);
+    set(&mut pairs, "v", app_version);
+    set(&mut pairs, "device_smzdm_version_code", app_version_rev);
+    set(&mut pairs, "device_system_version", "10.0");
+    set(&mut pairs, "apk_partner_name", "smzdm_download");
+    set(&mut pairs, "partner_name", "smzdm_download");
+    set(&mut pairs, "device_smzdm", "android");
+    set(&mut pairs, "f", "android");
+    set(&mut pairs, "basic_v", "0");
+    add_if_absent(&mut pairs, "device_type", "");
+    remove(&mut pairs, "smzdm_version");
+    remove(&mut pairs, "device_smzdm_version");
+    remove(&mut pairs, "device_name");
+    to_string(&pairs)
+}
+
+/// `token` = `sess` 的值。
+#[never_panics]
+pub fn token(cookie: &str) -> Option<String> {
+    match get_value(cookie, "sess") {
+        Some(v) if !v.is_empty() => Some(v),
+        _ => None,
+    }
+}
+
+/// `userId` = `smzdm_id` 的值。
+#[never_panics]
+pub fn user_id(cookie: &str) -> Option<String> {
+    match get_value(cookie, "smzdm_id") {
+        Some(v) if !v.is_empty() && v != "0" => Some(v),
+        _ => None,
+    }
+}
+
+/// Cookie 完整性检查结果。
+#[derive(Drop)]
+pub struct CookieCheck {
+    /// 缺少的必需字段（sess、device_rid）。
+    pub missing_required: Vec<String>,
+    /// 缺少的设备标识组（每组二选一：`device_id|pr_device_id`、`z_dr|pr_z_dr`）。
+    pub missing_device_group: Vec<String>,
+}
+
+#[never_panics]
+pub fn check(cookie: &str) -> CookieCheck {
+    let mut missing_required = Vec::new();
+    if !has(cookie, "sess") {
+        missing_required.push("sess".to_string());
+    }
+    if !has(cookie, "device_rid") {
+        missing_required.push("device_rid".to_string());
+    }
+    let mut missing_device_group = Vec::new();
+    if !has(cookie, "device_id") && !has(cookie, "pr_device_id") {
+        missing_device_group.push("device_id 或 pr_device_id".to_string());
+    }
+    if !has(cookie, "z_dr") && !has(cookie, "pr_z_dr") {
+        missing_device_group.push("z_dr 或 pr_z_dr".to_string());
+    }
+    CookieCheck { missing_required, missing_device_group }
+}

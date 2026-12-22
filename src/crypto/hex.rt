@@ -1,0 +1,67 @@
+//! 十六进制编码/解码。sign 用大写，device_rid（md5）用小写。
+
+const LOWER: &[u8; 16] = b"0123456789abcdef";
+const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+#[never_panics]
+pub fn encode_lower(bytes: &[u8]) -> String {
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len() * 2);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        out.push(LOWER[(bytes[i] >> 4) as usize]);
+        out.push(LOWER[(bytes[i] & 0x0f) as usize]);
+        i += 1;
+    }
+    match String::from_utf8(out) {
+        Ok(s) => s,
+        Err(_) => String::new(),
+    }
+}
+
+#[never_panics]
+pub fn encode_upper(bytes: &[u8]) -> String {
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len() * 2);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        out.push(UPPER[(bytes[i] >> 4) as usize]);
+        out.push(UPPER[(bytes[i] & 0x0f) as usize]);
+        i += 1;
+    }
+    match String::from_utf8(out) {
+        Ok(s) => s,
+        Err(_) => String::new(),
+    }
+}
+
+#[total]
+fn value(b: u8) -> Option<u8>
+    ensures { (n : ℕ) → result ≡ Some n → n < 16 }
+{
+    if b >= b'0' && b <= b'9' {
+        Some(b - b'0')
+    } else if b >= b'a' && b <= b'f' {
+        Some(b - b'a' + 10)
+    } else if b >= b'A' && b <= b'F' {
+        Some(b - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+/// 解码；长度为奇数或含非法字符时返回 `None`。
+#[never_panics]
+pub fn decode(text: &str) -> Option<Vec<u8>> {
+    let bytes = text.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len() / 2);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let hi = value(bytes[i])?;
+        let lo = value(bytes[i + 1])?;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Some(out)
+}

@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="简单签到：多站点自动签到管理界面">
+  <title>简单签到</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232563eb'/%3E%3Cpath d='M9 16.5l5 5 9-11' fill='none' stroke='%23fff' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <!-- 尽早应用主题，避免闪烁；无偏好时跟随系统。 -->
+  <script>
+    (function () {
+      try {
+        var pref = localStorage.getItem('sci-theme');
+        var dark = pref === 'dark' || (!pref && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        if (pref === 'light' || pref === 'dark') document.documentElement.dataset.theme = pref;
+        else if (dark) document.documentElement.dataset.theme = 'dark';
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#/overview">
+        <span class="brand-mark" aria-hidden="true">✓</span>
+        <span class="brand-text">简单签到</span>
+      </a>
+      <nav class="nav" id="nav" aria-label="主导航">
+        <a href="#/overview" data-route="overview">总览</a>
+        <a href="#/accounts" data-route="accounts">账号</a>
+        <a href="#/rules" data-route="rules">规则</a>
+        <a href="#/runs" data-route="runs">记录</a>
+        <a href="#/settings" data-route="settings">设置</a>
+      </nav>
+      <div class="topbar-actions">
+        <button class="icon-btn" id="theme-toggle" type="button" title="切换深色/浅色" aria-label="切换深色或浅色主题"></button>
+        <button class="icon-btn nav-toggle" id="nav-toggle" type="button" title="菜单" aria-label="展开菜单" aria-expanded="false" aria-controls="nav">
+          <span class="hamburger" aria-hidden="true"></span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="app" class="container" aria-live="polite"></main>
+
+  <footer class="footer">
+    <span>simple-check-in 管理界面 · 数据来自 <code>/api</code></span>
+  </footer>
+
+  <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
+  <script src="app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,18 @@
+# simple-check-in 单容器部署。
+#
+#   cd deploy && docker compose up -d --build
+#
+# 构建细节与访问方式见 README。
+
+services:
+  simple-check-in:
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile
+    image: simple-check-in:latest
+    container_name: simple-check-in
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/data
+    restart: unless-stopped

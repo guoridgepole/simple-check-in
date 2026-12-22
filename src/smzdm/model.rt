@@ -1,0 +1,201 @@
+//! 响应 JSON 的字段提取（纯函数）。信封：`{"error_code":…,"error_msg":…,"smzdm_id":…,"data":…}`。
+
+use crate::json::Json;
+
+/// 信封层的 `error_code`（可能是数字或字符串）。
+pub fn error_code(json: &Json) -> Option<i64> {
+    json.get("error_code").and_then(|v| v.as_i64_lenient())
+}
+
+pub fn is_success(json: &Json) -> bool {
+    error_code(json) == Some(0)
+}
+
+pub fn error_msg(json: &Json) -> String {
+    match json.get("error_msg").and_then(|v| v.as_str()) {
+        Some(s) => s.to_string(),
+        None => String::new(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Drop)]
+pub struct CheckinResult {
+    pub daily_num: i64,
+    pub cgold: i64,
+    pub silver: i64,
+    pub cards: i64,
+}
+
+/// `/checkin` 的数据对象：响应在 `data.*`，兼容脚本推断的 `data.data.*`。
+fn checkin_data(json: &Json) -> Option<&Json> {
+    let data = json.get("data")?;
+    match data.get("daily_num") {
+        Some(_) => Some(data),
+        None => data.get("data"),
+    }
+}
+
+/// 是否今日已签到（`data.is_signed_today == "1"`，重复签到时服务端仍返回 `error_code=0`、`error_msg="已签到"`）。
+pub fn is_signed_today(json: &Json) -> bool {
+    checkin_data(json)
+        .and_then(|d| d.get("is_signed_today"))
+        .and_then(|v| v.as_i64_lenient())
+        .map(|v| v == 1)
+        .unwrap_or(false)
+}
+
+/// `/checkin` 成功时的天数字段。
+pub fn checkin_result(json: &Json) -> Option<CheckinResult> {
+    let data = checkin_data(json)?;
+    Some(CheckinResult {
+        daily_num: data.get("daily_num").and_then(|v| v.as_i64_lenient()).unwrap_or(0),
+        cgold: data.get("cgold").and_then(|v| v.as_i64_lenient()).unwrap_or(0),
+        silver: data.get("pre_re_silver").and_then(|v| v.as_i64_lenient()).unwrap_or(0),
+        cards: data.get("cards").and_then(|v| v.as_i64_lenient()).unwrap_or(0),
+    })
+}
+
+/// `/checkin/show_view_v2`：`data.rows[].cell_data.checkin_continue.continue_checkin_reward_show`。
+pub fn continue_reward_shown(json: &Json) -> bool {
+    let data = match json.get("data") {
+        Some(d) => d,
+        None => return false,
+    };
+    let rows = match data.get("rows").and_then(|v| v.as_arr()) {
+        Some(r) => r,
+        None => return false,
+    };
+    let mut i = 0usize;
+    while i < rows.len() {
+        let cell = rows[i].get("cell_data");
+        if let Some(cont) = cell.and_then(|c| c.get("checkin_continue")) {
+            match cont.get("continue_checkin_reward_show").and_then(|v| v.as_bool()) {
+                Some(true) => return true,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 签到卡片上的连续天数：`data.rows[].cell_data.checkin_num`，兼容顶层 `checkin_days`/`daily_num`。
+pub fn card_checkin_days(json: &Json) -> Option<i64> {
+    let data = json.get("data")?;
+    if let Some(v) = data.get("checkin_days").or_else(|| data.get("daily_num")).and_then(|v| v.as_i64_lenient()) {
+        return Some(v);
+    }
+    let rows = data.get("rows").and_then(|v| v.as_arr())?;
+    let mut i = 0usize;
+    while i < rows.len() {
+        if let Some(v) = rows[i].get("cell_data").and_then(|c| c.get("checkin_num")).and_then(|v| v.as_i64_lenient()) {
+            return Some(v);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `/vip`：顶层 `smzdm_id` 或 `data.base.user_smzdm_id`。
+pub fn user_id_from_vip(json: &Json) -> Option<String> {
+    let top = json.get("smzdm_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let base = json
+        .get("data")
+        .and_then(|d| d.get("base"))
+        .and_then(|b| b.get("user_smzdm_id"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    match top {
+        Some(s) if !s.is_empty() && s != "0" => Some(s),
+        _ => match base {
+            Some(s) if !s.is_empty() && s != "0" => Some(s),
+            _ => None,
+        },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Drop)]
+pub struct VipInfo {
+    pub exp_current: String,
+    pub exp_level: String,
+    pub exp_current_level: String,
+    pub exp_level_expire: String,
+}
+
+pub fn vip_info(json: &Json) -> Option<VipInfo> {
+    let vip = json.get("data")?.get("vip")?;
+    let text = |key: &str| -> String {
+        match vip.get(key) {
+            Some(Json::Str(s)) => s.clone(),
+            Some(Json::Int(i)) => i.to_string(),
+            Some(Json::Num(f)) => format!("{}", f),
+            _ => String::new(),
+        }
+    };
+    Some(VipInfo {
+        exp_current: text("exp_current"),
+        exp_level: text("exp_level"),
+        exp_current_level: text("exp_current_level"),
+        exp_level_expire: text("exp_level_expire"),
+    })
+}
+
+/// 去掉 HTML 标签（奖励文案含 `<font>` 等）。
+pub fn strip_tags(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut inside = false;
+    let mut ch = html.chars();
+    while let Some(c) = ch.next() {
+        if c == '<' {
+            inside = true;
+        } else if c == '>' {
+            inside = false;
+        } else if !inside {
+            out.push(c);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn field_text(obj: &Json, key: &str) -> Option<String> {
+    match obj.get(key) {
+        Some(Json::Str(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Json::Int(i)) => Some(i.to_string()),
+        Some(Json::Num(f)) => Some(format!("{}", f)),
+        _ => None,
+    }
+}
+
+/// `/checkin/all_reward` 的可读摘要（`data.normal_reward.*`）；无可读内容返回 `None`。
+pub fn reward_summary(json: &Json) -> Option<String> {
+    let normal = json.get("data")?.get("normal_reward")?;
+    let reward_add = normal.get("reward_add");
+    if let (Some(title), Some(content)) = (reward_add.and_then(|r| field_text(r, "title")), reward_add.and_then(|r| field_text(r, "content"))) {
+        return Some(format!("{}: {}", title, strip_tags(&content)));
+    }
+    let gift = normal.get("gift");
+    let title = gift.and_then(|g| field_text(g, "title"));
+    let body = gift
+        .and_then(|g| field_text(g, "content_str"))
+        .or_else(|| gift.and_then(|g| field_text(g, "content")).map(|c| strip_tags(&c)))
+        .or_else(|| gift.and_then(|g| field_text(g, "sub_content")));
+    match (title, body) {
+        (Some(t), Some(b)) => Some(format!("{}: {}", t, b)),
+        (None, Some(b)) => Some(b),
+        (Some(t), None) => Some(t),
+        (None, None) => None,
+    }
+}
+
+/// `/checkin/extra_reward` 的可读摘要。
+pub fn extra_reward_summary(json: &Json) -> Option<String> {
+    let data = json.get("data")?;
+    let title = field_text(data, "title");
+    let body = data.get("gift").and_then(|g| field_text(g, "content")).map(|c| strip_tags(&c));
+    match (title, body) {
+        (Some(t), Some(b)) => Some(format!("{}: {}", t, b)),
+        (None, Some(b)) => Some(b),
+        (Some(t), None) => Some(t),
+        (None, None) => None,
+    }
+}

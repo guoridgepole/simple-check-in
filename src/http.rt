@@ -1,0 +1,8 @@
+//! 明文 HTTP/1.1 客户端与服务端基础。
+//!
+//! Rattle 标准库没有 HTTP/TLS：出网由 nginx 边车做 TLS，本模块只与 `127.0.0.1` 上的 nginx 说明文。
+//! 所有解析对任意字节输入不 panic（索引经边界检查、大小受限）。
+
+pub mod client;
+pub mod server;
+// pub mod uri;    // 查询串/百分号解码，稍后加入

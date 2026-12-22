@@ -1,0 +1,95 @@
+//! Base64（RFC 4648，标准字母表，带 `=` 填充）。sk 与签名结果的编码都用它。
+
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+#[never_panics]
+pub fn encode(input: &[u8]) -> String {
+    let mut out: Vec<u8> = Vec::with_capacity(((input.len() + 2) / 3) * 4);
+    let mut i = 0usize;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(ALPHABET[((n >> 18) & 63) as usize]);
+        out.push(ALPHABET[((n >> 12) & 63) as usize]);
+        out.push(ALPHABET[((n >> 6) & 63) as usize]);
+        out.push(ALPHABET[(n & 63) as usize]);
+        i += 3;
+    }
+    let rest = input.len() - i;
+    if rest == 1 {
+        let n = (input[i] as u32) << 16;
+        out.push(ALPHABET[((n >> 18) & 63) as usize]);
+        out.push(ALPHABET[((n >> 12) & 63) as usize]);
+        out.push(b'=');
+        out.push(b'=');
+    } else if rest == 2 {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+        out.push(ALPHABET[((n >> 18) & 63) as usize]);
+        out.push(ALPHABET[((n >> 12) & 63) as usize]);
+        out.push(ALPHABET[((n >> 6) & 63) as usize]);
+        out.push(b'=');
+    }
+    match String::from_utf8(out) {
+        Ok(s) => s,
+        Err(_) => String::new(),
+    }
+}
+
+/// 解码（与 OpenSSL/Node 的宽松规则一致）；遇到非法字符、错误填充或残缺时返回 `None`。
+/// 忽略空白（抓包粘贴的 sk 可能带换行）；允许省略末尾的 `=`。
+#[never_panics]
+pub fn decode(text: &str) -> Option<Vec<u8>> {
+    let mut table = [255u8; 256];
+    let mut i = 0usize;
+    while i < 64 {
+        table[ALPHABET[i] as usize] = i as u8;
+        i += 1;
+    }
+
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len() / 4 * 3);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut pad_seen: u32 = 0;
+    let mut count: usize = 0;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' || b == b' ' || b == b'\t' {
+            i += 1;
+            continue;
+        }
+        if b == b'=' {
+            pad_seen = pad_seen.wrapping_add(1);
+            i += 1;
+            continue;
+        }
+        if pad_seen > 0 {
+            return None;
+        }
+        let v = table[b as usize];
+        if v == 255 {
+            return None;
+        }
+        acc = acc.wrapping_shl(6) | u32::from(v);
+        bits = bits.wrapping_add(6);
+        count = count.wrapping_add(1);
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc.wrapping_shr(bits)) & 0xff) as u8);
+        }
+        i += 1;
+    }
+    let rem = count % 4;
+    if pad_seen == 0 {
+        // 末尾 1 个字符（6 位）凑不出任何字节：残缺。
+        if rem == 1 {
+            return None;
+        }
+    } else {
+        // 有填充时，填充数必须恰好补足 4 的倍数。
+        if pad_seen > 2 || rem.wrapping_add(usize::try_from(pad_seen).unwrap_or(0)) != 4 {
+            return None;
+        }
+    }
+    Some(out)
+}

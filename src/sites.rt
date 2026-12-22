@@ -1,0 +1,34 @@
+//! 签到类型（站点适配器）注册表。
+//!
+//! V1 只有「什么值得买」（`smzdm`）。新增一种签到时：
+//! 1. 在 `KINDS` 登记 `kind` 与中文标签；
+//! 2. 实现该类型的执行/测试流程（可参照 `smzdm` 模块与 `runner::execute`）；
+//! 3. 在 `scheduler::run_one`、`api::test_account` 等分发点接入。
+
+pub const SMZDM: &str = "smzdm";
+
+/// (kind, 中文标签)。
+pub const KINDS: [(&str, &str); 1] = [(SMZDM, "什么值得买")];
+
+pub fn supported(kind: &str) -> bool {
+    let mut i = 0usize;
+    while i < KINDS.len() {
+        if KINDS[i].0 == kind {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 标签；未知类型原样返回 kind。
+pub fn label(kind: &str) -> &str {
+    let mut i = 0usize;
+    while i < KINDS.len() {
+        if KINDS[i].0 == kind {
+            return KINDS[i].1;
+        }
+        i += 1;
+    }
+    kind
+}

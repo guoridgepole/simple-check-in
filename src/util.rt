@@ -1,0 +1,5 @@
+//! 通用小工具：随机数（/dev/urandom）、本地时钟。
+
+pub mod rand;
+
+pub mod httpdate;

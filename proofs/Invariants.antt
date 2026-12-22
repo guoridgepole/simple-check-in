@@ -1,0 +1,38 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use length, ◌≤◌, ◌%◌, ◌≡◌, ⊤
+from Rattle.std.specs.System.Fs.Clauses use no_claim
+from Rattle.simple_check_in.crate.given use crypto-base64-encode-given, crypto-hex-decode-given, store-impl-RunStore-append-given, util-rand-random_bytes-given, crypto-sha256-sha256-given
+
+abbrev pub crypto-base64-encode {𝓁} : crypto-base64-encode-given {𝓁, _}
+crypto-base64-encode = record {
+  loop-i = λ now. now.i ≤ length now.input.now;
+}
+
+abbrev pub crypto-hex-decode {𝓁} : crypto-hex-decode-given {𝓁, _}
+crypto-hex-decode = record {
+  loop-i = λ now. now.i % 2 ≡ 0 × length now.bytes.now % 2 ≡ 0 × now.i ≤ length now.bytes.now;
+}
+
+
+abbrev pub store-impl-RunStore-append {𝓁} : store-impl-RunStore-append-given {𝓁, _}
+store-impl-RunStore-append = record {
+  loop-i = λ now. now.i ≤ length now.self.old.records;
+}
+
+abbrev pub util-rand-random_bytes {𝓁} : util-rand-random_bytes-given {𝓁, _}
+util-rand-random_bytes = record {
+  File-ghosts = record { allows = no_claim };
+  loop-i = λ now. now.i ≤ length now.out × length now.out ≡ now.args.n;
+}
+
+abbrev pub crypto-sha256-sha256 {𝓁} : crypto-sha256-sha256-given {𝓁, _}
+crypto-sha256-sha256 = record {
+  loop-msg = λ _. ⊤;
+  loop-k = λ _. ⊤;
+  loop-chunk = λ _. ⊤;
+  loop-j = λ now. now.j ≤ 16 × length now.w ≡ 64;
+  loop-j-2 = λ now. 16 ≤ now.j × now.j ≤ 64 × length now.w ≡ 64;
+  loop-s = λ _. ⊤;
+  loop-i = λ _. ⊤;
+}

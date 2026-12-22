@@ -1,0 +1,781 @@
+//! 管理 API（契约见 docs/api.md）：路由、信封、脱敏、账号/规则/记录/设置的处理。
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::config::{Account, Config};
+use crate::http::server::{HttpRequest, HttpResponse};
+use crate::json::{self, Json};
+use crate::schedule;
+use crate::sites;
+use crate::smzdm::api;
+use crate::store::{RunRecord, RunStore, STATE_RUNNING};
+use crate::util::rand;
+
+#[derive(Drop)]
+pub struct Queued {
+    pub account_id: String,
+    pub trigger: String,
+    /// 第几次尝试（0 = 非重试；重试时为 ≥2）。
+    pub attempt: i64,
+}
+
+#[derive(Drop)]
+pub struct RetryState {
+    pub account_id: String,
+    pub attempts: i64,
+    pub at: i64,
+}
+
+/// 调度器的共享状态：每个账号的下一次执行时间与网络错误重试。
+#[derive(Drop)]
+pub struct SchedState {
+    pub next_at: Vec<(String, i64)>,
+    pub retry: Vec<RetryState>,
+}
+
+#[derive(Drop)]
+pub struct AppState {
+    pub data_dir: String,
+    pub config_path: String,
+    pub config: Mutex<Config>,
+    pub version: AtomicU64,
+    pub store: Mutex<RunStore>,
+    pub queue: Mutex<Vec<Queued>>,
+    pub sched: Mutex<SchedState>,
+    pub started_at: i64,
+}
+
+/// 从调度状态里移除某账号的下一次时间与重试。
+#[unconfined]
+pub fn drop_id_from_schedule(sched: &mut SchedState, id: &str) {
+    let mut kept: Vec<(String, i64)> = Vec::with_capacity(sched.next_at.len());
+    for entry in sched.next_at.iter() {
+        if entry.0 != id {
+            kept.push(entry.clone());
+        }
+    }
+    sched.next_at = kept;
+    let mut retries: Vec<RetryState> = Vec::with_capacity(sched.retry.len());
+    for r in sched.retry.iter() {
+        if r.account_id != id {
+            retries.push(RetryState { account_id: r.account_id.clone(), attempts: r.attempts, at: r.at });
+        }
+    }
+    sched.retry = retries;
+}
+
+/// 清掉某账号的重试记录。
+#[unconfined]
+pub fn drop_retry(sched: &mut SchedState, id: &str) {
+    let mut retries: Vec<RetryState> = Vec::with_capacity(sched.retry.len());
+    for r in sched.retry.iter() {
+        if r.account_id != id {
+            retries.push(RetryState { account_id: r.account_id.clone(), attempts: r.attempts, at: r.at });
+        }
+    }
+    sched.retry = retries;
+}
+
+/// 清掉某账号的下一次执行时间。
+#[unconfined]
+pub fn drop_next_at(sched: &mut SchedState, id: &str) {
+    let mut kept: Vec<(String, i64)> = Vec::with_capacity(sched.next_at.len());
+    for entry in sched.next_at.iter() {
+        if entry.0 != id {
+            kept.push(entry.clone());
+        }
+    }
+    sched.next_at = kept;
+}
+
+#[derive(Drop)]
+pub struct ApiError {
+    pub status: u16,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl ApiError {
+    #[unconfined]
+    fn bad(message: String) -> ApiError {
+        ApiError { status: 400, code: "bad_request", message }
+    }
+    #[unconfined]
+    fn not_found(message: String) -> ApiError {
+        ApiError { status: 404, code: "not_found", message }
+    }
+    #[unconfined]
+    fn conflict(message: String) -> ApiError {
+        ApiError { status: 409, code: "conflict", message }
+    }
+}
+
+impl AppState {
+    #[unconfined]
+    pub fn new(data_dir: &str) -> Result<Arc<AppState>, String> {
+        std::fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败：{}", e))?;
+        let config_path = format!("{}/config.json", data_dir);
+        let config = Config::load(&config_path)?;
+        let store = RunStore::open(&format!("{}/runs.jsonl", data_dir), config.settings.log_keep);
+        let state = Arc::new(AppState {
+            data_dir: data_dir.to_string(),
+            config_path,
+            config: Mutex::new(config),
+            version: AtomicU64::new(1),
+            store: Mutex::new(store),
+            queue: Mutex::new(Vec::new()),
+            sched: Mutex::new(SchedState { next_at: Vec::new(), retry: Vec::new() }),
+            started_at: rand::now_unix(),
+        });
+        Ok(state)
+    }
+
+    #[unconfined]
+    pub fn now(&self) -> i64 {
+        rand::now_unix()
+    }
+
+    #[unconfined]
+    pub fn config(&self) -> Config {
+        self.config.lock().clone()
+    }
+
+    /// 保存配置并递增版本号（调度器据此重算）。
+    #[unconfined]
+    pub fn replace_config(&self, config: Config) -> Result<(), ApiError> {
+        config.validate().map_err(ApiError::bad)?;
+        config.save(&self.config_path).map_err(|e| ApiError { status: 500, code: "internal", message: e })?;
+        let mut guard = self.config.lock();
+        *guard = config;
+        drop(guard);
+        self.version.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn account_mut<F, T>(&self, id: &str, f: F) -> Result<T, ApiError>
+    where
+        F: FnOnce(&mut Account) -> Result<T, String> + Drop + std::marker::Unconditional,
+        T: Drop,
+    {
+        let mut guard = self.config.lock();
+        let index = guard.account_index(id).ok_or_else(|| ApiError::not_found("账号不存在".to_string()))?;
+        let account = guard
+            .accounts
+            .get_mut(index)
+            .ok_or_else(|| ApiError::not_found("账号不存在".to_string()))?;
+        let result = f(account).map_err(ApiError::bad)?;
+        let saved = guard.save(&self.config_path);
+        drop(guard);
+        saved.map_err(|e| ApiError { status: 500, code: "internal", message: e })?;
+        self.version.fetch_add(1, Ordering::SeqCst);
+        Ok(result)
+    }
+
+    #[unconfined]
+    fn api_client(config: &Config) -> api::ApiClient {
+        api::ApiClient::new(&config.settings.proxy_host, &config.settings.app_version, &config.settings.app_version_rev)
+    }
+}
+
+impl crate::http::server::Handler for AppState {
+    #[unconfined]
+    fn handle(&self, request: &HttpRequest) -> HttpResponse {
+        let outcome = self.route(request);
+        let (status, body) = match outcome {
+            Ok(data) => {
+                let mut env = Json::obj();
+                env.set("ok", Json::Bool(true));
+                env.set("data", data);
+                (200, env.to_string())
+            }
+            Err(e) => {
+                let mut err = Json::obj();
+                err.set("code", Json::Str(e.code.to_string()));
+                err.set("message", Json::Str(e.message));
+                let mut env = Json::obj();
+                env.set("ok", Json::Bool(false));
+                env.set("error", err);
+                (e.status, env.to_string())
+            }
+        };
+        HttpResponse::json(status, &body)
+    }
+}
+
+impl AppState {
+    #[unconfined]
+    fn route(&self, req: &HttpRequest) -> Result<Json, ApiError> {
+        let segments: Vec<&str> = req.path.split('/').filter(|s| !s.is_empty()).collect();
+        let method = req.method.as_str();
+        match (method, segments.as_slice()) {
+            ("GET", ["api", "status"]) => self.status(),
+            ("GET", ["api", "kinds"]) => self.list_kinds(),
+            ("GET", ["api", "accounts"]) => self.list_accounts(),
+            ("POST", ["api", "accounts"]) => self.create_account(&self.parse_body(req)?),
+            ("GET", ["api", "accounts", id]) => self.get_account(id),
+            ("PUT", ["api", "accounts", id]) => self.update_account(id, &self.parse_body(req)?),
+            ("DELETE", ["api", "accounts", id]) => self.delete_account(id),
+            ("POST", ["api", "accounts", id, "test"]) => self.test_account(id),
+            ("POST", ["api", "accounts", id, "run"]) => self.run_account(id),
+            ("GET", ["api", "rules"]) => self.get_rules(),
+            ("PUT", ["api", "rules"]) => self.put_rules(&self.parse_body(req)?),
+            ("GET", ["api", "rules", "preview"]) => self.rules_preview(req),
+            ("GET", ["api", "runs"]) => self.list_runs(req),
+            ("GET", ["api", "runs", id]) => self.get_run(id),
+            ("GET", ["api", "settings"]) => self.get_settings(),
+            ("PUT", ["api", "settings"]) => self.put_settings(&self.parse_body(req)?),
+            ("GET", ["api", "export"]) => self.export(req),
+            ("POST", ["api", "import"]) => self.import(&self.parse_body(req)?),
+            (_, ["api", ..]) => Err(ApiError::not_found("接口不存在或方法不支持".to_string())),
+            _ => Err(ApiError::not_found("接口不存在".to_string())),
+        }
+    }
+
+    #[unconfined]
+    fn parse_body(&self, req: &HttpRequest) -> Result<Json, ApiError> {
+        let text = std::str::from_utf8(&req.body).map_err(|_| ApiError::bad("请求体不是 UTF-8".to_string()))?;
+        if text.trim().is_empty() {
+            return Ok(Json::Obj(Vec::new()));
+        }
+        json::parse(text).map_err(|e| ApiError::bad(format!("JSON 不合法：{}", e.message)))
+    }
+
+    /// 支持的签到类型。
+    #[unconfined]
+    fn list_kinds(&self) -> Result<Json, ApiError> {
+        let mut items = Vec::new();
+        let mut i = 0usize;
+        while i < sites::KINDS.len() {
+            let mut o = Json::obj();
+            o.set("kind", Json::Str(sites::KINDS[i].0.to_string()));
+            o.set("label", Json::Str(sites::KINDS[i].1.to_string()));
+            items.push(o);
+            i += 1;
+        }
+        Ok(Json::Arr(items))
+    }
+
+    #[unconfined]
+    fn status(&self) -> Result<Json, ApiError> {
+        let config = self.config();
+        let mut store = self.store.lock();
+        store.refresh_if_changed();
+        let sched = self.sched.lock();
+        let now = self.now();
+        let mut accounts = Vec::new();
+        for account in &config.accounts {
+            let tz = config.rule_for(account).tz_offset_minutes;
+            let today = crate::time::format_date(crate::time::to_local(now, tz).days);
+            let mut o = Json::obj();
+            o.set("id", Json::Str(account.id.clone()));
+            o.set("name", Json::Str(account.name.clone()));
+            o.set("kind", Json::Str(account.kind.clone()));
+            o.set("kind_label", Json::Str(sites::label(&account.kind).to_string()));
+            o.set("enabled", Json::Bool(account.enabled));
+            o.set("needs_relogin", Json::Bool(account.needs_relogin));
+            o.set("today", today_json(store.latest_for(&account.id, &today), tz));
+            o.set("next_run_at", opt_int(sched_next(&sched, &account.id, account)));
+            accounts.push(o);
+        }
+        let mut data = Json::obj();
+        data.set("server_time", Json::Int(now));
+        data.set("uptime_sec", Json::Int(now.wrapping_sub(self.started_at)));
+        data.set("config_version", Json::Int(i64::try_from(self.version.load(Ordering::SeqCst)).unwrap()));
+        let mut next_all: Option<i64> = None;
+        for a in &config.accounts {
+            if let Some(t) = sched_next(&sched, &a.id, a) {
+                next_all = Some(match next_all {
+                    Some(x) if x <= t => x,
+                    _ => t,
+                });
+            }
+        }
+        data.set("next_run_at", opt_int(next_all));
+        data.set("accounts", Json::Arr(accounts));
+        Ok(data)
+    }
+
+    #[unconfined]
+    fn list_accounts(&self) -> Result<Json, ApiError> {
+        let config = self.config();
+        let mut store = self.store.lock();
+        store.refresh_if_changed();
+        let sched = self.sched.lock();
+        let now = self.now();
+        let mut items = Vec::new();
+        for account in &config.accounts {
+            items.push(account_json(account, &config, &store, &sched, now));
+        }
+        Ok(Json::Arr(items))
+    }
+
+    #[unconfined]
+    fn create_account(&self, body: &Json) -> Result<Json, ApiError> {
+        let input = AccountInput::from_json(body)?;
+        if input.cookie.is_none() {
+            return Err(ApiError::bad("新增账号必须提供 Cookie".to_string()));
+        }
+        let kind = input.kind.unwrap_or_else(|| sites::SMZDM.to_string());
+        if !sites::supported(&kind) {
+            return Err(ApiError::bad(format!("暂不支持的签到类型：{}", kind)));
+        }
+        let account = Account {
+            id: Config::new_account_id(rand::random_u32()),
+            name: input.name,
+            kind,
+            enabled: input.enabled.unwrap_or(true),
+            cookie: input.cookie.unwrap_or_default().trim().to_string(),
+            sk: input.sk.unwrap_or_default().trim().to_string(),
+            rule: input.rule,
+            needs_relogin: false,
+        };
+        crate::smzdm::cookie::check(&account.cookie);
+        let config = self.config();
+        let mut next = config;
+        if next.account_index(&account.id).is_some() {
+            return Err(ApiError::conflict("账号 id 冲突，请重试".to_string()));
+        }
+        next.accounts.push(account);
+        self.replace_config(next)?;
+        let config = self.config();
+        let store = self.store.lock();
+        let sched = self.sched.lock();
+        let created = config.accounts.last().unwrap();
+        Ok(account_json(created, &config, &store, &sched, self.now()))
+    }
+
+    #[unconfined]
+    fn get_account(&self, id: &str) -> Result<Json, ApiError> {
+        let config = self.config();
+        let account = config.account_index(id).and_then(|i| config.accounts.get(i)).ok_or_else(|| ApiError::not_found("账号不存在".to_string()))?;
+        let store = self.store.lock();
+        let sched = self.sched.lock();
+        Ok(account_json(account, &config, &store, &sched, self.now()))
+    }
+
+    #[unconfined]
+    fn update_account(&self, id: &str, body: &Json) -> Result<Json, ApiError> {
+        let input = AccountInput::from_json(body)?;
+        let mut guard = self.config.lock();
+        let index = guard.account_index(id).ok_or_else(|| ApiError::not_found("账号不存在".to_string()))?;
+        let account = guard
+            .accounts
+            .get_mut(index)
+            .ok_or_else(|| ApiError::not_found("账号不存在".to_string()))?;
+        if let Some(k) = &input.kind {
+            if *k != account.kind {
+                return Err(ApiError::bad("签到类型创建后不可更改".to_string()));
+            }
+        }
+        if !input.name.is_empty() {
+            account.name = input.name;
+        }
+        if let Some(e) = input.enabled {
+            account.enabled = e;
+        }
+        if let Some(c) = input.cookie {
+            if !c.trim().is_empty() {
+                account.cookie = c.trim().to_string();
+                account.needs_relogin = false;
+            }
+        }
+        if let Some(s) = input.sk {
+            if !s.trim().is_empty() {
+                account.sk = s.trim().to_string();
+            }
+        }
+        if input.clear_sk {
+            account.sk = String::new();
+        }
+        if input.rule_set {
+            account.rule = input.rule;
+        }
+        let updated = account.clone();
+        drop(guard);
+        self.replace_config(self.config())?;
+        let config = self.config();
+        let store = self.store.lock();
+        let sched = self.sched.lock();
+        Ok(account_json(&updated, &config, &store, &sched, self.now()))
+    }
+
+    #[unconfined]
+    fn delete_account(&self, id: &str) -> Result<Json, ApiError> {
+        let mut config = self.config();
+        let index = config.account_index(id).ok_or_else(|| ApiError::not_found("账号不存在".to_string()))?;
+        if self.store.lock().running_now(id) {
+            return Err(ApiError::conflict("该账号正在运行中，暂不能删除".to_string()));
+        }
+        config.accounts.remove(index);
+        self.replace_config(config)?;
+        let mut sched = self.sched.lock();
+        drop_id_from_schedule(&mut sched, id);
+        let mut data = Json::obj();
+        data.set("deleted", Json::Bool(true));
+        Ok(data)
+    }
+
+    /// 测试连接：只调用 show_view_v2。
+    #[unconfined]
+    fn test_account(&self, id: &str) -> Result<Json, ApiError> {
+        let config = self.config();
+        let account = config.account_index(id).and_then(|i| config.accounts.get(i)).cloned().ok_or_else(|| ApiError::not_found("账号不存在".to_string()))?;
+        if !sites::supported(&account.kind) {
+            let mut data = Json::obj();
+            data.set("ok", Json::Bool(false));
+            data.set("logged_in", Json::Bool(false));
+            data.set("message", Json::Str(format!("暂不支持的签到类型：{}", account.kind)));
+            return Ok(data);
+        }
+        let client = AppState::api_client(&config);
+        let creds = api::prepare_credentials(&account.cookie, &account.sk, &config.settings.app_version, &config.settings.app_version_rev);
+        let now = self.now();
+        let server_now = client.server_time().unwrap_or(now);
+        let mut data = Json::obj();
+        match client.show_view(&creds.cookie_android, server_now.wrapping_mul(1000), now) {
+            Ok(call) => {
+                let logged_in = call.is_success();
+                data.set("ok", Json::Bool(true));
+                data.set("logged_in", Json::Bool(logged_in));
+                data.set("user_id", match creds.user_id { Some(u) => Json::Str(u), None => Json::Null });
+                data.set("message", if logged_in { Json::Str("登录态有效".to_string()) } else {
+                    Json::Str(format!("登录态无效：{}", call.json.as_ref().map(crate::smzdm::model::error_msg).unwrap_or_default()))
+                });
+                let mut card = Json::obj();
+                card.set("checkin_days", opt_int(call.json.as_ref().and_then(crate::smzdm::model::card_checkin_days)));
+                card.set("continue_reward", Json::Bool(call.json.as_ref().map(crate::smzdm::model::continue_reward_shown).unwrap_or(false)));
+                data.set("card", card);
+                let _ = self.account_mut(id, |a| {
+                    a.needs_relogin = !logged_in;
+                    Ok(())
+                });
+            }
+            Err(e) => {
+                data.set("ok", Json::Bool(false));
+                data.set("logged_in", Json::Bool(false));
+                data.set("message", Json::Str(format!("网络/代理错误：{}", e)));
+            }
+        }
+        Ok(data)
+    }
+
+    #[unconfined]
+    fn run_account(&self, id: &str) -> Result<Json, ApiError> {
+        let config = self.config();
+        let account = config.account_index(id).and_then(|i| config.accounts.get(i)).ok_or_else(|| ApiError::not_found("账号不存在".to_string()))?;
+        let mut store = self.store.lock();
+        store.refresh_if_changed();
+        if store.running_now(id) {
+            return Err(ApiError::conflict("该账号正在运行中".to_string()));
+        }
+        drop(store);
+        let mut queue = self.queue.lock();
+        if queue.iter().any(|q| q.account_id == id) {
+            return Err(ApiError::conflict("该账号已在队列中".to_string()));
+        }
+        queue.push(Queued { account_id: account.id.clone(), trigger: "manual".to_string(), attempt: 0 });
+        let mut data = Json::obj();
+        data.set("queued", Json::Bool(true));
+        Ok(data)
+    }
+
+    #[unconfined]
+    fn get_rules(&self) -> Result<Json, ApiError> {
+        let config = self.config();
+        let mut data = Json::obj();
+        data.set("default", crate::config::rule_to_json(&config.default_rule));
+        Ok(data)
+    }
+
+    #[unconfined]
+    fn put_rules(&self, body: &Json) -> Result<Json, ApiError> {
+        let rule = body.get("default").ok_or_else(|| ApiError::bad("缺少 default 规则".to_string()))?;
+        let rule = crate::config::rule_from_json(rule).map_err(ApiError::bad)?;
+        let mut config = self.config();
+        config.default_rule = rule;
+        self.replace_config(config)?;
+        let config = self.config();
+        let mut data = Json::obj();
+        data.set("default", crate::config::rule_to_json(&config.default_rule));
+        Ok(data)
+    }
+
+    #[unconfined]
+    fn rules_preview(&self, req: &HttpRequest) -> Result<Json, ApiError> {
+        let config = self.config();
+        let count: usize = req.query_param("count").and_then(|c| c.parse().ok()).unwrap_or(5).min(20);
+        let runs = schedule::next_runs(&config.default_rule, self.now(), count);
+        let mut arr = Vec::new();
+        for t in runs {
+            arr.push(Json::Int(t));
+        }
+        let mut data = Json::obj();
+        data.set("runs", Json::Arr(arr));
+        Ok(data)
+    }
+
+    #[unconfined]
+    fn list_runs(&self, req: &HttpRequest) -> Result<Json, ApiError> {
+        let account = req.query_param("account").unwrap_or("");
+        let limit: usize = req.query_param("limit").and_then(|c| c.parse().ok()).unwrap_or(50).min(500);
+        let mut store = self.store.lock();
+        store.refresh_if_changed();
+        let mut items = Vec::new();
+        for r in store.records.iter() {
+            if !account.is_empty() && r.account_id != account {
+                continue;
+            }
+            items.push(run_json(r));
+            if items.len() >= limit {
+                break;
+            }
+        }
+        Ok(Json::Arr(items))
+    }
+
+    #[unconfined]
+    fn get_run(&self, id: &str) -> Result<Json, ApiError> {
+        let mut store = self.store.lock();
+        store.refresh_if_changed();
+        let record = store.records.iter().find(|r| r.id == id).ok_or_else(|| ApiError::not_found("运行记录不存在".to_string()))?;
+        Ok(run_json(record))
+    }
+
+    #[unconfined]
+    fn get_settings(&self) -> Result<Json, ApiError> {
+        let config = self.config();
+        let mut s = Json::obj();
+        s.set("app_version", Json::Str(config.settings.app_version.clone()));
+        s.set("app_version_rev", Json::Str(config.settings.app_version_rev.clone()));
+        s.set("egress_base", Json::Str(format!("http://{}/egress", config.settings.proxy_host)));
+        s.set("proxy_host", Json::Str(config.settings.proxy_host.clone()));
+        s.set("log_keep", Json::Int(config.settings.log_keep));
+        s.set("listen", Json::Str(config.settings.listen.clone()));
+        s.set("server_time", Json::Int(self.now()));
+        s.set("config_version", Json::Int(i64::try_from(self.version.load(Ordering::SeqCst)).unwrap()));
+        s.set("version", Json::Str(env_version()));
+        Ok(s)
+    }
+
+    #[unconfined]
+    fn put_settings(&self, body: &Json) -> Result<Json, ApiError> {
+        let mut config = self.config();
+        if let Some(v) = body.get("app_version").and_then(|x| x.as_str()) {
+            if v.trim().is_empty() {
+                return Err(ApiError::bad("App 版本不能为空".to_string()));
+            }
+            config.settings.app_version = v.trim().to_string();
+        }
+        if let Some(v) = body.get("app_version_rev").and_then(|x| x.as_str()) {
+            config.settings.app_version_rev = v.trim().to_string();
+        }
+        if let Some(v) = body.get("proxy_host").or_else(|| body.get("egress_base")).and_then(|x| x.as_str()) {
+            let host = v.trim().trim_start_matches("http://").trim_end_matches("/egress").to_string();
+            if host.is_empty() {
+                return Err(ApiError::bad("代理地址不能为空".to_string()));
+            }
+            config.settings.proxy_host = host;
+        }
+        if let Some(v) = body.get("log_keep").and_then(|x| x.as_i64()) {
+            config.settings.log_keep = v;
+        }
+        if let Some(v) = body.get("listen").and_then(|x| x.as_str()) {
+            config.settings.listen = v.trim().to_string();
+        }
+        self.replace_config(config)?;
+        self.get_settings()
+    }
+
+    #[unconfined]
+    fn export(&self, req: &HttpRequest) -> Result<Json, ApiError> {
+        let config = self.config();
+        let redact = req.query_param("redact") == Some("1");
+        let mut json = config.to_json();
+        if redact {
+            if let Json::Obj(entries) = &mut json {
+                let mut i = 0usize;
+                while i < entries.len() {
+                    if entries[i].0 == "accounts" {
+                        if let Json::Arr(accounts) = &mut entries[i].1 {
+                            let mut a = 0usize;
+                            while a < accounts.len() {
+                                if let Json::Obj(fields) = &mut accounts[a] {
+                                    let mut f = 0usize;
+                                    while f < fields.len() {
+                                        if fields[f].0 == "cookie" || fields[f].0 == "sk" {
+                                            let plain = fields[f].1.as_str().unwrap_or("");
+                                            let masked = if fields[f].0 == "cookie" { mask_cookie(plain) } else { mask(plain) };
+                                            fields[f].1 = Json::Str(masked);
+                                        }
+                                        f += 1;
+                                    }
+                                }
+                                a += 1;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+        Ok(json)
+    }
+
+    #[unconfined]
+    fn import(&self, body: &Json) -> Result<Json, ApiError> {
+        let mut config = Config::from_json(body).map_err(ApiError::bad)?;
+        // 脱敏值（`****xxxx`）不覆盖已有账号的真实凭据：导入脱敏导出文件时保留原值。
+        let current = self.config();
+        let mut i = 0usize;
+        while i < config.accounts.len() {
+            let incoming = &mut config.accounts[i];
+            if incoming.cookie.starts_with("****") || incoming.sk.starts_with("****") {
+                if let Some(j) = current.account_index(&incoming.id) {
+                    if let Some(existing) = current.accounts.get(j) {
+                        if incoming.cookie.starts_with("****") {
+                            incoming.cookie = existing.cookie.clone();
+                        }
+                        if incoming.sk.starts_with("****") {
+                            incoming.sk = existing.sk.clone();
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        self.replace_config(config)?;
+        let mut data = Json::obj();
+        data.set("imported", Json::Bool(true));
+        Ok(data)
+    }
+}
+
+#[unconfined]
+fn env_version() -> String {
+    crate::VERSION.to_string()
+}
+
+#[unconfined]
+fn sched_next(sched: &SchedState, id: &str, account: &Account) -> Option<i64> {
+    if !account.enabled || account.needs_relogin {
+        return None;
+    }
+    sched.next_at.iter().find(|(a, _)| a == id).map(|(_, t)| *t)
+}
+
+/// 运行记录的 API JSON：补上类型标签。
+#[unconfined]
+fn run_json(r: &RunRecord) -> Json {
+    let mut o = r.to_json();
+    o.set("kind_label", Json::Str(sites::label(&r.kind).to_string()));
+    o
+}
+
+#[unconfined]
+fn opt_int(v: Option<i64>) -> Json {
+    match v {
+        Some(i) => Json::Int(i),
+        None => Json::Null,
+    }
+}
+
+/// 脱敏：`****` + 末 4 位；空串原样。
+#[unconfined]
+pub fn mask(secret: &str) -> String {
+    if secret.is_empty() {
+        return String::new();
+    }
+    let tail: String = secret.chars().rev().take(4).collect::<Vec<char>>().into_iter().rev().collect();
+    format!("****{}", tail)
+}
+
+#[unconfined]
+fn account_json(account: &Account, config: &Config, store: &RunStore, sched: &SchedState, now: i64) -> Json {
+    let tz = config.rule_for(account).tz_offset_minutes;
+    let today = crate::time::format_date(crate::time::to_local(now, tz).days);
+    let mut o = Json::obj();
+    o.set("id", Json::Str(account.id.clone()));
+    o.set("name", Json::Str(account.name.clone()));
+    o.set("kind", Json::Str(account.kind.clone()));
+    o.set("kind_label", Json::Str(sites::label(&account.kind).to_string()));
+    o.set("enabled", Json::Bool(account.enabled));
+    o.set("cookie_masked", Json::Str(mask_cookie(&account.cookie)));
+    o.set("has_sk", Json::Bool(!account.sk.is_empty()));
+    o.set("sk_masked", Json::Str(mask(&account.sk)));
+    o.set("rule", match &account.rule {
+        Some(r) => crate::config::rule_to_json(r),
+        None => Json::Null,
+    });
+    o.set("needs_relogin", Json::Bool(account.needs_relogin));
+    o.set("today", today_json(store.latest_for(&account.id, &today), tz));
+    o.set("next_run_at", opt_int(sched_next(sched, &account.id, account)));
+    o
+}
+
+/// Cookie 脱敏：只显示 `sess` 的末 4 位。
+#[unconfined]
+fn mask_cookie(cookie: &str) -> String {
+    match crate::smzdm::cookie::token(cookie) {
+        Some(t) => mask(&t),
+        None => String::new(),
+    }
+}
+
+#[unconfined]
+fn today_json(latest: Option<&RunRecord>, tz: i32) -> Json {
+    let mut o = Json::obj();
+    match latest {
+        None => {
+            o.set("state", Json::Str("none".to_string()));
+        }
+        Some(r) => {
+            o.set("state", Json::Str(r.state.clone()));
+            o.set("started_at", opt_int(Some(r.started_at)));
+            o.set("finished_at", opt_int(if r.state == STATE_RUNNING { None } else { Some(r.finished_at) }));
+            o.set("summary", Json::Str(r.summary.clone()));
+            o.set("daily_num", opt_int(r.daily_num));
+            o.set("cgold", opt_int(r.cgold));
+            o.set("silver", opt_int(r.silver));
+        }
+    }
+    let _ = tz;
+    o
+}
+
+/// 账号写入载荷。
+#[derive(Drop)]
+struct AccountInput {
+    name: String,
+    enabled: Option<bool>,
+    cookie: Option<String>,
+    sk: Option<String>,
+    rule: Option<crate::schedule::Rule>,
+    rule_set: bool,
+    clear_sk: bool,
+    kind: Option<String>,
+}
+
+impl AccountInput {
+    #[unconfined]
+    fn from_json(v: &Json) -> Result<AccountInput, ApiError> {
+        let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let kind = v.get("kind").and_then(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let (rule, rule_set) = match v.get("rule") {
+            None => (None, false),
+            Some(Json::Null) => (None, true),
+            Some(r) => (Some(crate::config::rule_from_json(r).map_err(ApiError::bad)?), true),
+        };
+        Ok(AccountInput {
+            name,
+            enabled: v.get("enabled").and_then(|x| x.as_bool()),
+            cookie: v.get("cookie").and_then(|x| x.as_str()).map(|s| s.to_string()),
+            sk: v.get("sk").and_then(|x| x.as_str()).map(|s| s.to_string()),
+            rule,
+            rule_set,
+            clear_sk: v.get("clear_sk").and_then(|x| x.as_bool()).unwrap_or(false),
+            kind,
+        })
+    }
+}

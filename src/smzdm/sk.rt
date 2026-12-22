@@ -1,0 +1,73 @@
+//! 设备签名 `sk` 与设备标识（与 smzdm_checkin.js 一致）。
+//!
+//! - `deviceId`：32 位 `[0-9a-zA-Z]`；未提供真实 `sk` 时按账号确定性派生
+//!   （`sha256("smzdm_script_device_v1:" + userId)` 逐字节对 62 取模映射到字符集），跨运行固定；
+//! - `sk = Base64(DES-ECB-PKCS7(key = "geZm53XA", 明文 = userId + deviceId))`；
+//! - `device_rid`（Cookie）= `md5(deviceId)` 的小写十六进制；
+//! - 用户从 App 抓到的真实 `sk` 可反解出设备段，用于把 Cookie 的 `device_rid` 对齐到同一设备。
+
+use crate::crypto::{base64, des, hex, md5, sha256};
+use crate::smzdm::cookie;
+
+/// CryptoJS 用 16 字节 key 调用 DES，但只取前 64 位，即 `"geZm53XA"`。
+pub const DES_KEY: &[u8; 8] = b"geZm53XA";
+pub const DEVICE_SALT: &str = "smzdm_script_device_v1";
+pub const DEVICE_ALPHABET: &[u8; 62] =
+    b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+/// 按账号派生固定的 32 位设备串。
+#[never_panics]
+pub fn device_id_for(user_id: &str) -> String {
+    let source = format!("{}:{}", DEVICE_SALT, user_id);
+    let digest = sha256::sha256(source.as_bytes());
+    let mut out = String::with_capacity(32);
+    let mut i = 0usize;
+    while i < 32 {
+        out.push(DEVICE_ALPHABET[(digest[i] as usize) % DEVICE_ALPHABET.len()] as char);
+        i += 1;
+    }
+    out
+}
+
+/// 生成 `sk`。
+#[never_panics]
+pub fn make_sk(user_id: &str, device_id: &str) -> String {
+    let plain = format!("{}{}", user_id, device_id);
+    base64::encode(&des::encrypt_ecb_pkcs7(DES_KEY, plain.as_bytes()))
+}
+
+/// `device_rid` = md5(deviceId)。
+#[never_panics]
+pub fn device_rid(device_id: &str) -> String {
+    hex::encode_lower(&md5::md5(device_id.as_bytes()))
+}
+
+/// 从真实 `sk` 反解设备段；不是有效 sk 或不属于该账号时返回 `None`。
+#[never_panics]
+pub fn decode_sk_device(sk: &str, user_id: &str) -> Option<String> {
+    if user_id.is_empty() {
+        return None;
+    }
+    let cipher = base64::decode(sk)?;
+    let plain = des::decrypt_ecb_pkcs7(DES_KEY, &cipher)?;
+    let text = String::from_utf8(plain).ok()?;
+    if !text.starts_with(user_id) {
+        return None;
+    }
+    match text.get(user_id.len()..) {
+        Some(rest) => Some(rest.to_string()),
+        None => None,
+    }
+}
+
+/// 让 Cookie 的 `device_rid` 与给定设备串一致（不同则覆盖）。
+#[never_panics]
+pub fn align_device_rid(cookie: &str, device_id: &str) -> String {
+    let rid = device_rid(device_id);
+    if cookie::get_value(cookie, "device_rid").as_deref() == Some(rid.as_str()) {
+        return cookie.to_string();
+    }
+    let mut pairs = cookie::parse(cookie);
+    cookie::set(&mut pairs, "device_rid", &rid);
+    cookie::to_string(&pairs)
+}

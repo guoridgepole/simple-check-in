@@ -1,0 +1,154 @@
+//! 表单公共参数与签名。
+//!
+//! 与 bot.js 的 `signFormData` 一致：
+//! 1. 公共参数 `weixin=1 basic_v=0 f=android v=<App 版本> time=<服务器秒级时间戳>000 zhuanzai_ab=` 与业务参数合并；
+//! 2. **值为空的键不参与签名**（但仍随表单发送）；
+//! 3. 其余键按 ASCII 升序，拼成 `k=v&k=v`，去掉所有空格，末尾追加 `&key=<SIGN_KEY>`；
+//! 4. `sign = MD5(...)` 的 32 位大写十六进制。
+
+use crate::crypto::{hex, md5};
+
+pub const SIGN_KEY: &str = "apr1$AwP!wRRT$gJ/q.X24poeBInlUJC";
+
+/// 有序表单：保持插入顺序发送；签名另行排序。
+#[derive(Debug, Clone, PartialEq, Eq, Drop)]
+pub struct Form {
+    pub fields: Vec<(String, String)>,
+}
+
+impl Form {
+    #[never_panics]
+    pub fn new() -> Form {
+        Form { fields: Vec::new() }
+    }
+
+    #[never_panics]
+    pub fn push(&mut self, key: &str, value: &str) {
+        self.fields.push((key.to_string(), value.to_string()));
+    }
+
+    #[never_panics]
+    pub fn get(&self, key: &str) -> Option<&str> {
+        let mut i = 0usize;
+        while i < self.fields.len() {
+            if self.fields[i].0 == key {
+                return Some(&self.fields[i].1);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// 签名串（含末尾 `&key=`）。
+    #[never_panics]
+    pub fn sign_source(&self) -> String {
+        // 只取非空值，按 key 排序（ASCII）。
+        let mut keys: Vec<&(String, String)> = Vec::new();
+        let mut i = 0usize;
+        while i < self.fields.len() {
+            if !self.fields[i].1.is_empty() {
+                keys.push(&self.fields[i]);
+            }
+            i += 1;
+        }
+        keys.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut joined = String::new();
+        let mut first = true;
+        let mut j = 0usize;
+        while j < keys.len() {
+            if !first {
+                joined.push('&');
+            }
+            first = false;
+            joined.push_str(&keys[j].0);
+            joined.push('=');
+            joined.push_str(&keys[j].1);
+            j += 1;
+        }
+        // 去掉所有空格（与脚本的 replace(/ /g, '') 一致）。
+        let mut no_spaces = joined.replace(' ', "");
+        no_spaces.push_str("&key=");
+        no_spaces.push_str(SIGN_KEY);
+        no_spaces
+    }
+
+    /// `sign` 字段的值。
+    #[never_panics]
+    pub fn sign(&self) -> String {
+        hex::encode_upper(&md5::md5(self.sign_source().as_bytes()))
+    }
+
+    /// 把 `sign` 追加到表单末尾（脚本的 `{ ...newData, sign }`）。签名按追加前的字段计算。
+    #[never_panics]
+    pub fn push_sign(&mut self) {
+        let sign = self.sign();
+        self.fields.push(("sign".to_string(), sign));
+    }
+
+    /// 按 `application/x-www-form-urlencoded` 编码（RFC 3986 未保留字符原样，其余百分号编码，空格为 `%20`）。
+    #[never_panics]
+    pub fn to_urlencoded(&self) -> String {
+        let mut out = String::new();
+        let mut i = 0usize;
+        while i < self.fields.len() {
+            if i > 0 {
+                out.push('&');
+            }
+            encode_into(&mut out, &self.fields[i].0);
+            out.push('=');
+            encode_into(&mut out, &self.fields[i].1);
+            i += 1;
+        }
+        out
+    }
+}
+
+#[never_panics]
+fn encode_into(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let unreserved = (b >= b'A' && b <= b'Z')
+            || (b >= b'a' && b <= b'z')
+            || (b >= b'0' && b <= b'9')
+            || b == b'-'
+            || b == b'_'
+            || b == b'.'
+            || b == b'~';
+        if unreserved {
+            out.push(b as char);
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        i += 1;
+    }
+}
+
+/// 构造带公共参数的表单。`business` 为接口自己的参数（可含空值）。
+#[never_panics]
+pub fn build_form(business: &[(&str, &str)], app_version: &str, server_time_ms: i64) -> Form {
+    let secs = server_time_ms / 1000;
+    let mut form = Form::new();
+    form.push("weixin", "1");
+    form.push("basic_v", "0");
+    form.push("f", "android");
+    form.push("v", app_version);
+    form.push("time", &format!("{}000", secs));
+    form.push("zhuanzai_ab", "");
+    for (k, v) in business {
+        form.push(k, v);
+    }
+    form
+}
+
+/// `request_key` 请求头：8 位随机数（10000000..=99999999）紧接秒级时间戳。
+#[never_panics]
+pub fn request_key(random_u32: u32, now_unix_secs: i64) -> String {
+    let r = (random_u32 % 90_000_000) + 10_000_000;
+    format!("{}{}", r, now_unix_secs)
+}

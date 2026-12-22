@@ -1,0 +1,390 @@
+//! 极简 HTTP/1.1 客户端：一次请求一条连接（`Connection: close`），支持 Content-Length 与 chunked 响应体。
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+/// 响应体上限（值得买的 JSON 都很小）。
+pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Drop)]
+pub struct Request {
+    pub method: String,
+    /// 含查询串的路径，如 `/egress/user-api/checkin?x=1`。
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Request {
+    #[unconfined]
+    pub fn new(method: &str, path: &str) -> Request {
+        Request {
+            method: method.to_string(),
+            path: path.to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    #[unconfined]
+    pub fn header(mut self, name: &str, value: &str) -> Request {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    #[unconfined]
+    pub fn body(mut self, body: Vec<u8>) -> Request {
+        self.body = body;
+        self
+    }
+
+    #[unconfined]
+    pub fn set_default_headers(&mut self, host: &str) {
+        if !self.has_header("Host") {
+            self.headers.push(("Host".to_string(), host.to_string()));
+        }
+        if !self.has_header("Connection") {
+            self.headers.push(("Connection".to_string(), "close".to_string()));
+        }
+        if !self.has_header("Content-Length") {
+            self.headers.push(("Content-Length".to_string(), self.body.len().to_string()));
+        }
+        if !self.has_header("Accept-Encoding") {
+            self.headers.push(("Accept-Encoding".to_string(), "identity".to_string()));
+        }
+    }
+
+    #[unconfined]
+    fn has_header(&self, name: &str) -> bool {
+        self.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+    }
+
+    /// 序列化为请求报文。
+    #[unconfined]
+    pub fn to_bytes(&self, _host: &str) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::with_capacity(256 + self.body.len());
+        let mut line = String::with_capacity(128);
+        line.push_str(&self.method);
+        line.push(' ');
+        line.push_str(&self.path);
+        line.push_str(" HTTP/1.1\r\n");
+        out.extend_from_slice(line.as_bytes());
+        let mut i = 0usize;
+        while i < self.headers.len() {
+            out.extend_from_slice(self.headers[i].0.as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(self.headers[i].1.as_bytes());
+            out.extend_from_slice(b"\r\n");
+            i += 1;
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(&self.body);
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Drop)]
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    /// 不区分大小写取第一个同名头的值。
+    #[unconfined]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let mut i = 0usize;
+        while i < self.headers.len() {
+            if self.headers[i].0.eq_ignore_ascii_case(name) {
+                return Some(&self.headers[i].1);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[unconfined]
+    pub fn body_str(&self) -> Option<&str> {
+        std::str::from_utf8(&self.body).ok()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Drop)]
+pub enum HttpError {
+    Connect(String),
+    Write(String),
+    Read(String),
+    Parse(String),
+    TooLarge(String),
+}
+
+impl std::fmt::Display for HttpError {
+    #[unconfined]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HttpError::Connect(s) => write!(f, "连接失败: {}", s),
+            HttpError::Write(s) => write!(f, "发送失败: {}", s),
+            HttpError::Read(s) => write!(f, "读取失败: {}", s),
+            HttpError::Parse(s) => write!(f, "响应不合法: {}", s),
+            HttpError::TooLarge(s) => write!(f, "响应过大: {}", s),
+        }
+    }
+}
+
+/// 向 `host:port` 发送一次请求并读回响应。
+#[unconfined]
+pub fn send(host_port: &str, request: &Request, timeout: Duration) -> Result<Response, HttpError> {
+    let mut request = request.clone();
+    request.set_default_headers(host_port);
+
+    let stream = TcpStream::connect(host_port).map_err(|e| HttpError::Connect(e.to_string()))?;
+    stream.set_read_timeout(Some(timeout)).ok();
+    stream.set_write_timeout(Some(timeout)).ok();
+    let mut stream = stream;
+
+    let bytes = request.to_bytes(host_port);
+    let mut written = 0usize;
+    while written < bytes.len() {
+        let n = stream.write(&bytes[written..]).map_err(|e| HttpError::Write(e.to_string()))?;
+        if n == 0 {
+            return Err(HttpError::Write("写入 0 字节".to_string()));
+        }
+        written += n;
+    }
+    stream.flush().ok();
+
+    read_response(&mut stream)
+}
+
+#[unconfined]
+fn io_message(e: &std::io::Error) -> String {
+    format!("{}（kind={:?}）", e, e.kind())
+}
+
+/// 读到 `\r\n\r\n` 为止，返回 (头部字节, 已读入的正文前缀)。
+#[unconfined]
+fn read_head(stream: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>), HttpError> {
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(pos) = find_header_end(&buf) {
+            let start = pos.wrapping_add(4);
+            if let Some(rest) = buf.get(start..) {
+                let body_prefix = rest.to_vec();
+                buf.truncate(pos);
+                return Ok((buf, body_prefix));
+            }
+            return Err(HttpError::Parse("响应头位置不合法".to_string()));
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err(HttpError::TooLarge(format!("响应头超过 {} 字节", MAX_HEADER_BYTES)));
+        }
+        let n = match stream.read(&mut chunk) {
+            Ok(0) => return Err(HttpError::Parse("连接在响应头结束前关闭".to_string())),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(HttpError::Read(io_message(&e))),
+        };
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+#[unconfined]
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let mut i = 0usize;
+    loop {
+        let end = i.saturating_add(4);
+        if end > buf.len() {
+            return None;
+        }
+        if let Some(s) = buf.get(i..end) {
+            if s == b"\r\n\r\n" {
+                return Some(i);
+            }
+        }
+        i = i.wrapping_add(1);
+    }
+}
+
+#[unconfined]
+fn read_response(stream: &mut TcpStream) -> Result<Response, HttpError> {
+    let (head, mut body_prefix) = read_head(stream)?;
+    let head_text = std::str::from_utf8(&head).map_err(|_| HttpError::Parse("响应头不是 UTF-8".to_string()))?;
+
+    let mut lines = head_text.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let mut parts = status_line.split(' ');
+    let version = parts.next().unwrap_or("");
+    if !version.starts_with("HTTP/") {
+        return Err(HttpError::Parse("状态行不合法".to_string()));
+    }
+    let status: u16 = match parts.next().and_then(|s| s.parse().ok()) {
+        Some(s) => s,
+        None => return Err(HttpError::Parse("状态码不合法".to_string())),
+    };
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        match line.find(':') {
+            Some(colon) => {
+                let name = line[..colon].trim();
+                let value = line[colon + 1..].trim();
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value.parse::<usize>().ok();
+                } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                    chunked = value.to_lowercase().contains("chunked");
+                }
+                headers.push((name.to_string(), value.to_string()));
+            }
+            None => return Err(HttpError::Parse("响应头行缺少冒号".to_string())),
+        }
+    }
+
+    let mut body: Vec<u8> = Vec::new();
+    if chunked {
+        // chunked：逐块读取十六进制长度行 + 数据 + CRLF，直到 0 长度块，再读尾随 CRLF。
+        loop {
+            let size_line = read_line(stream, &mut body_prefix)?;
+            let size_text = size_line.trim();
+            let size_end = match size_text.find(';') {
+                Some(i) => &size_text[..i],
+                None => size_text,
+            };
+            let size = usize::from_str_radix(size_end, 16)
+                .map_err(|_| HttpError::Parse(format!("chunk 长度不合法: {}", size_end)))?;
+            if body.len().saturating_add(size) > MAX_BODY_BYTES {
+                return Err(HttpError::TooLarge("chunked 响应体过大".to_string()));
+            }
+            if size == 0 {
+                // 读到块结束后的 CRLF（以及可能的 trailer），直接读到连接关闭或读到 CRLF。
+                let _ = read_until_close_or_crlf(stream, &mut body_prefix);
+                break;
+            }
+            read_exact_from(stream, &mut body_prefix, size, &mut body)?;
+            let _ = read_line(stream, &mut body_prefix)?; // 块尾 CRLF
+        }
+    } else if let Some(len) = content_length {
+        if len > MAX_BODY_BYTES {
+            return Err(HttpError::TooLarge(format!("响应体 {} 字节", len)));
+        }
+        body = body_prefix;
+        if body.len() > len {
+            body.truncate(len);
+        }
+        while body.len() < len {
+            let mut chunk = [0u8; 8192];
+            let n = match stream.read(&mut chunk) {
+                Ok(0) => break, // 连接提前关闭：按已收到的内容处理
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(HttpError::Read(io_message(&e))),
+            };
+            body.extend_from_slice(&chunk[..n]);
+            if body.len() > len {
+                body.truncate(len);
+            }
+        }
+    } else {
+        // 无长度信息（或 HEAD）：读到连接关闭。
+        body = body_prefix;
+        let mut chunk = [0u8; 8192];
+        loop {
+            if body.len() > MAX_BODY_BYTES {
+                return Err(HttpError::TooLarge("响应体过大".to_string()));
+            }
+            let n = match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(HttpError::Read(io_message(&e))),
+            };
+            body.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    Ok(Response { status, headers, body })
+}
+
+/// 读一行（以 `\n` 结尾），去掉行尾 `\r\n`。
+#[unconfined]
+fn read_line(stream: &mut TcpStream, prefix: &mut Vec<u8>) -> Result<String, HttpError> {
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        if !prefix.is_empty() {
+            let b = prefix.remove(0);
+            line.push(b);
+            if b == b'\n' {
+                break;
+            }
+            continue;
+        }
+        let mut one = [0u8; 1];
+        let n = match stream.read(&mut one) {
+            Ok(0) => return Err(HttpError::Parse("chunked 数据意外结束".to_string())),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(HttpError::Read(io_message(&e))),
+        };
+        if n == 0 {
+            return Err(HttpError::Parse("chunked 数据意外结束".to_string()));
+        }
+        line.push(one[0]);
+        if one[0] == b'\n' {
+            break;
+        }
+    }
+    while line.last() == Some(&b'\n') || line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    String::from_utf8(line).map_err(|_| HttpError::Parse("chunk 长度行不是 UTF-8".to_string()))
+}
+
+#[unconfined]
+fn read_exact_from(stream: &mut TcpStream, prefix: &mut Vec<u8>, len: usize, out: &mut Vec<u8>) -> Result<(), HttpError> {
+    let mut remaining = len;
+    while remaining > 0 {
+        if prefix.is_empty() {
+            let mut chunk = [0u8; 8192];
+            let n = match stream.read(&mut chunk) {
+                Ok(0) => return Err(HttpError::Parse("chunked 数据意外结束".to_string())),
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(HttpError::Read(io_message(&e))),
+            };
+            prefix.extend_from_slice(&chunk[..n]);
+        }
+        let take = remaining.min(prefix.len());
+        out.extend_from_slice(&prefix[..take]);
+        prefix.drain(..take);
+        remaining -= take;
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn read_until_close_or_crlf(stream: &mut TcpStream, prefix: &mut Vec<u8>) -> Result<(), HttpError> {
+    // 忽略 trailer，读到连接关闭即可（nginx 在 `Connection: close` 下会关闭）。
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {
+                if prefix.len() > MAX_HEADER_BYTES {
+                    return Ok(());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Ok(()),
+        }
+    }
+}

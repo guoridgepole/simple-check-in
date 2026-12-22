@@ -1,0 +1,11 @@
+# simple-check-in: 什么值得买自动签到
+# Rattle 使用本地检出的工具链（../rattle/rattle，构建方法见 README）。
+
+module(name = "simple_check_in")
+
+bazel_dep(name = "rattle")
+
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)
