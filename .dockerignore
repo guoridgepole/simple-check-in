@@ -1,0 +1,24 @@
+# 构建上下文排除项
+.git
+.gitignore
+.idea
+.vscode
+.DS_Store
+
+# 依赖与临时产物
+**/node_modules
+**/.env
+**/.env.*
+**/*.log
+**/*.tmp
+
+# 本地运行数据（真实账号 Cookie、密码哈希、推送 Webhook、运行记录）
+/config.json
+/runs.jsonl
+/deploy/data
+
+# 本机构建缓存与工具链输出（deploy/build/simple_check_in 与 web/dist 需要保留）
+/bazel-*
+/MODULE.bazel.lock
+/build
+/web/dist/*.map
