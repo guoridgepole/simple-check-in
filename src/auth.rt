@@ -6,7 +6,7 @@
 //!   当前置 nginx（同机/同容器，TCP 对端为本机）时，再取它设置的 `X-Real-IP` 作为真实客户端地址；
 //!   只有对端也是内网地址时才信任 `X-Real-IP`，避免直连本进程伪造该头绕过限制。
 
-use crate::crypto::{hex, sha256};
+use crate::crypto::{hex, hmac};
 use crate::http::server::HttpRequest;
 use crate::util::rand;
 use std::net::IpAddr;
@@ -32,49 +32,17 @@ pub struct LoginFailure {
     pub last_failed_at: i64,
 }
 
-/// HMAC-SHA256（RFC 2104）。仅内部用于口令派生。
-#[unconfined]
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    let mut k = [0u8; 64];
-    if key.len() > 64 {
-        let hashed = sha256::sha256(key);
-        let mut i = 0usize;
-        while i < 32 {
-            k[i] = hashed[i];
-            i += 1;
-        }
-    } else {
-        let mut i = 0usize;
-        while i < key.len() {
-            k[i] = key[i];
-            i += 1;
-        }
-    }
-    let mut inner: Vec<u8> = Vec::with_capacity(64 + message.len());
-    let mut outer: Vec<u8> = Vec::with_capacity(64 + 32);
-    let mut i = 0usize;
-    while i < 64 {
-        inner.push(k[i] ^ 0x36);
-        outer.push(k[i] ^ 0x5c);
-        i += 1;
-    }
-    inner.extend_from_slice(message);
-    let inner_hash = sha256::sha256(&inner);
-    outer.extend_from_slice(&inner_hash);
-    sha256::sha256(&outer)
-}
-
-/// PBKDF2-HMAC-SHA256（dkLen = 32，单块）。
+/// PBKDF2-HMAC-SHA256（dkLen = 32，单块）。HMAC 由 `crypto::hmac` 提供（RFC 4231 向量测试覆盖）。
 #[unconfined]
 fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: i64) -> [u8; 32] {
     let mut block: Vec<u8> = Vec::with_capacity(salt.len() + 4);
     block.extend_from_slice(salt);
     block.extend_from_slice(&[0, 0, 0, 1]);
-    let mut u = hmac_sha256(password, &block);
+    let mut u = hmac::sha256_hmac(password, &block);
     let mut out = u;
     let mut i = 1i64;
     while i < iterations {
-        u = hmac_sha256(password, &u);
+        u = hmac::sha256_hmac(password, &u);
         let mut j = 0usize;
         while j < 32 {
             out[j] ^= u[j];

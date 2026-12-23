@@ -1,0 +1,220 @@
+//! 钉钉群机器人：Webhook 发送文本消息，可选「加签」。
+//!
+//! 出网仍由 nginx 承担 TLS：本模块向本地代理的 `/egress/dingtalk/` 发明文 HTTP，
+//! nginx 代理到 `https://oapi.dingtalk.com/`（见 deploy/nginx/conf.d/checkin.conf）。
+
+use std::time::Duration;
+
+use crate::crypto::{base64, hmac};
+use crate::http::client::{self, Request};
+use crate::json::{self, Json};
+use crate::push::{FieldSpec, PushChannel};
+
+pub const HOST: &str = "oapi.dingtalk.com";
+/// 钉钉主机前缀（出网路径会去掉它，保留 `/robot/send?...`）。
+pub const HOST_HTTPS_PREFIX: &str = "https://oapi.dingtalk.com/";
+/// 允许用户粘贴的 Webhook 前缀。
+pub const WEBHOOK_PREFIX: &str = "https://oapi.dingtalk.com/robot/send?";
+/// nginx 出网代理前缀（映射到 https://oapi.dingtalk.com/）。
+pub const EGRESS_PREFIX: &str = "/egress/dingtalk/";
+const TIMEOUT_SECS: u64 = 15;
+
+/// 配置字段声明。
+#[unconfined]
+pub fn fields() -> Vec<FieldSpec> {
+    vec![
+        FieldSpec {
+            key: "webhook",
+            label: "Webhook 地址",
+            required: true,
+            secret: true,
+            placeholder: "https://oapi.dingtalk.com/robot/send?access_token=...",
+            hint: "钉钉群 → 群设置 → 机器人 → 自定义机器人，复制 Webhook 地址",
+        },
+        FieldSpec {
+            key: "secret",
+            label: "加签密钥",
+            required: false,
+            secret: true,
+            placeholder: "SEC...",
+            hint: "机器人安全设置中的「加签」密钥；使用关键词或 IP 白名单时可留空",
+        },
+    ]
+}
+
+#[unconfined]
+pub fn validate(ch: &PushChannel) -> Result<(), String> {
+    validate_webhook(&ch.config_get("webhook"))?;
+    validate_secret(&ch.config_get("secret"))?;
+    Ok(())
+}
+
+#[unconfined]
+fn validate_webhook(webhook: &str) -> Result<(), String> {
+    let w = webhook.trim();
+    if w.is_empty() {
+        return Err("请填写钉钉机器人 Webhook 地址".to_string());
+    }
+    if w.chars().count() > 2048 {
+        return Err("Webhook 地址过长".to_string());
+    }
+    let mut chars = w.chars();
+    while let Some(c) = chars.next() {
+        if c.is_whitespace() || c.is_control() {
+            return Err("Webhook 地址不能包含空白或控制字符".to_string());
+        }
+    }
+    if !w.starts_with(WEBHOOK_PREFIX) {
+        return Err(format!("Webhook 必须以 {} 开头", WEBHOOK_PREFIX));
+    }
+    let query = w.get(WEBHOOK_PREFIX.len()..).unwrap_or("");
+    match query_value(query, "access_token") {
+        Some(token) if !token.is_empty() => Ok(()),
+        _ => Err("Webhook 缺少 access_token 参数".to_string()),
+    }
+}
+
+#[unconfined]
+fn validate_secret(secret: &str) -> Result<(), String> {
+    let s = secret.trim();
+    if s.len() > 256 {
+        return Err("加签密钥过长".to_string());
+    }
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c.is_whitespace() || c.is_control() {
+            return Err("加签密钥不能包含空白或控制字符".to_string());
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    let mut parts = query.split('&');
+    while let Some(part) = parts.next() {
+        match part.find('=') {
+            Some(pos) => {
+                if &part[..pos] == key {
+                    return Some(&part[pos + 1..]);
+                }
+            }
+            None => {
+                if part == key {
+                    return Some("");
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 钉钉「加签」：HMAC-SHA256(secret, timestamp + "\n" + secret) → Base64 → URL 编码。
+#[unconfined]
+pub fn sign(secret: &str, timestamp_ms: i64) -> String {
+    let string_to_sign = format!("{}\n{}", timestamp_ms, secret);
+    let mac = hmac::sha256_hmac(secret.as_bytes(), string_to_sign.as_bytes());
+    url_encode(&base64::encode(&mac))
+}
+
+/// URL 百分号编码（保留 RFC 3986 unreserved 字符）。
+#[unconfined]
+pub fn url_encode(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let bytes = input.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let unreserved = (b >= b'A' && b <= b'Z')
+            || (b >= b'a' && b <= b'z')
+            || (b >= b'0' && b <= b'9')
+            || b == b'-'
+            || b == b'_'
+            || b == b'.'
+            || b == b'~';
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// 发往本机 nginx 出网代理的请求路径：`/egress/dingtalk/robot/send?...`（含加签参数）。
+#[unconfined]
+pub fn request_path(webhook: &str, secret: &str, now_unix: i64) -> String {
+    let tail = webhook.trim().get(HOST_HTTPS_PREFIX.len()..).unwrap_or("");
+    let mut path = format!("{}{}", EGRESS_PREFIX, tail);
+    if !secret.is_empty() {
+        let timestamp_ms = now_unix.wrapping_mul(1000);
+        let signature = sign(secret, timestamp_ms);
+        path.push_str(&format!("&timestamp={}&sign={}", timestamp_ms, signature));
+    }
+    path
+}
+
+/// 实际发送：经本机 nginx 出网代理 POST 到钉钉机器人。
+#[unconfined]
+pub fn send(ch: &PushChannel, proxy_host: &str, now_unix: i64, content: &str) -> Result<(), String> {
+    validate(ch)?;
+    let webhook = ch.config_get("webhook");
+    let secret = ch.config_get("secret");
+    let path = request_path(&webhook, &secret, now_unix);
+
+    let mut root = Json::obj();
+    root.set("msgtype", Json::Str("text".to_string()));
+    let mut text = Json::obj();
+    text.set("content", Json::Str(content.to_string()));
+    root.set("text", text);
+    let body = root.to_string();
+
+    let request = Request::new("POST", &path)
+        .header("Host", HOST)
+        .header("User-Agent", "simple-check-in")
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json; charset=utf-8")
+        .body(body.into_bytes());
+    let response = client::send(proxy_host, &request, Duration::from_secs(TIMEOUT_SECS))
+        .map_err(|e| format!("网络/代理错误：{}", e))?;
+    let body_text = response.body_str().unwrap_or("");
+    let parsed = json::parse(body_text).ok();
+    let code = parsed.as_ref().and_then(|v| v.get("errcode")).and_then(|x| x.as_i64_lenient());
+    let message = parsed
+        .as_ref()
+        .and_then(|v| v.get("errmsg"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    if response.status == 200 && code == Some(0) {
+        return Ok(());
+    }
+    match code {
+        Some(c) => Err(format!("钉钉返回错误（errcode {}）：{}", c, message)),
+        None => Err(format!("钉钉返回 HTTP {}：{}", response.status, preview(body_text, 200))),
+    }
+}
+
+#[unconfined]
+fn preview(text: &str, max_chars: usize) -> String {
+    if text.is_empty() {
+        return "（空响应）".to_string();
+    }
+    let mut out = String::new();
+    let mut chars = text.chars();
+    let mut i = 0usize;
+    while i < max_chars {
+        match chars.next() {
+            Some(c) => out.push(c),
+            None => return out,
+        }
+        i += 1;
+    }
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}

@@ -1,10 +1,12 @@
-//! 加密/编码原语：值得买 App 端协议所需的全部算法。
+//! 加密/编码原语：值得买 App 端协议所需的算法，以及 HMAC-SHA256（口令派生、钉钉机器人加签）。
 //!
-//! 全部为纯函数，并以 `#[never_panics]`（`hex::value` 为 `#[total]`）验证不 panic。
+//! 全部为纯函数；`base64`/`des`/`hex`/`md5`/`sha256` 以 `#[never_panics]`（`hex::value` 为 `#[total]`）
+//! 验证不 panic，`hmac` 为 `#[unconfined]`（正确性由 RFC 4231 向量测试保证）。
 //! 正确性以 `tests/vectors/crypto.json`（Node/OpenSSL/CryptoJS 三方一致）为基准，见 tools/gen-crypto-vectors.mjs。
 
 pub mod base64;
 pub mod des;
 pub mod hex;
+pub mod hmac;
 pub mod md5;
 pub mod sha256;

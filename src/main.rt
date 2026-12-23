@@ -10,6 +10,7 @@ mod config;
 mod crypto;
 mod http;
 mod json;
+mod push;
 mod runner;
 mod schedule;
 mod scheduler;
@@ -121,6 +122,8 @@ fn run_once(state: &Arc<api::AppState>, account_id: &str, fast: bool) {
     );
     let outcome = runner::execute(&creds, &account.id, &account.name, &account.kind, "manual", &client, runner::Pace { fast }, tz, &run_id);
     scheduler::persist_outcome(state, &account.id, &outcome.record);
+    // CLI 单次执行没有自动重试：无论结果如何都同步推送（进程退出前发送完成）。
+    scheduler::notify_push_sync(state, &outcome.record);
     println!("{}", outcome.record.to_json().to_string());
     if outcome.record.state != store::STATE_SUCCESS && outcome.record.state != store::STATE_PARTIAL {
         std::process::exit(1);

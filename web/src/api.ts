@@ -331,6 +331,71 @@ export const getRun = (id: string) => request<Run>('GET', `/runs/${encodeURIComp
 export const getSettings = () => request<Settings>('GET', '/settings');
 export const putSettings = (input: SettingsInput) => request<Settings>('PUT', '/settings', input);
 
+// ---------- 推送 ----------
+
+/** 推送事件：签到运行结束后的结果（即 RunState 去掉 running）。 */
+export type PushEvent = 'success' | 'partial' | 'failed' | 'needs_relogin';
+
+/** 某种推送方式的配置字段声明；前端据此动态渲染表单，新增推送方式无需改页面。 */
+export interface PushField {
+  key: string;
+  label: string;
+  required: boolean;
+  /** 凭据字段：读取接口只返回 `****` + 末 4 位；编辑时留空表示保持不变 */
+  secret: boolean;
+  placeholder: string;
+  hint: string;
+}
+
+/** 推送方式（kind → 中文标签 + 字段声明），由 GET /api/push 提供；目前只有钉钉机器人。 */
+export interface PushKind {
+  kind: string;
+  label: string;
+  fields: PushField[];
+}
+
+/** 推送渠道（读取视图）。config 的值按字段声明脱敏。 */
+export interface PushChannel {
+  id: string;
+  kind: string;
+  kind_label?: string;
+  name: string;
+  enabled: boolean;
+  events: PushEvent[];
+  /** 字段名 → 值（凭据为 `****` + 末 4 位，未设置为空串） */
+  config: Record<string, string>;
+}
+
+/** 新增/修改推送渠道。config 中省略、空串或 `****` 开头的值表示保持不变；clear_fields 清除已保存的值。 */
+export interface PushChannelInput {
+  name: string;
+  /** 仅创建时生效 */
+  kind?: string;
+  enabled: boolean;
+  events: PushEvent[];
+  config: Record<string, string>;
+  clear_fields?: string[];
+}
+
+export interface PushResponse {
+  kinds: PushKind[];
+  channels: PushChannel[];
+}
+
+/** 测试推送结果：ok=false 为发送失败（message 为可直接展示的原因）。 */
+export interface PushTestResult {
+  ok: boolean;
+  message: string;
+}
+
+export const getPush = () => request<PushResponse>('GET', '/push');
+export const createPushChannel = (input: PushChannelInput) => request<PushChannel>('POST', '/push', input);
+export const updatePushChannel = (id: string, input: PushChannelInput) =>
+  request<PushChannel>('PUT', `/push/${encodeURIComponent(id)}`, input);
+export const deletePushChannel = (id: string) => request<{ deleted: boolean }>('DELETE', `/push/${encodeURIComponent(id)}`);
+export const testPushChannel = (id: string) =>
+  request<PushTestResult>('POST', `/push/${encodeURIComponent(id)}/test`, undefined, { timeoutMs: 30000 });
+
 /** 导出配置并返回 Blob（失败时抛 ApiError）。 */
 export async function exportConfig(redact: boolean): Promise<Blob> {
   let res: Response;

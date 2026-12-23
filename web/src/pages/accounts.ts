@@ -15,7 +15,7 @@ import {
 import { createRuleForm } from '../components/rule-form';
 import { h } from '../dom';
 import { fmtDateTime, KIND_FALLBACK } from '../format';
-import { btn, confirmDialog, errorMessage, field, openDialog, pageHead, resultList, stateChip, toast } from '../ui';
+import { btn, confirmDialog, errorMessage, field, openDialog, openDrawer, pageHead, resultList, stateChip, toast } from '../ui';
 import type { Page } from '../router';
 
 const COLUMNS = ['名称', '类型', '启用', 'Cookie', 'sk', '今日状态', '下次执行', '操作'];
@@ -351,60 +351,12 @@ export const accountsPage: Page = {
         }
       }
 
-      const close = openDrawer(editing ? '编辑账号' : '新增账号', form, [cancelBtn, saveBtn], () => {
+      const drawer = openDrawer(editing ? '编辑账号' : '新增账号', form, [cancelBtn, saveBtn], () => {
         closeDrawer = undefined;
       });
-      window.setTimeout(() => nameInput.focus(), 60);
-    }
-
-    /**
-     * 右侧抽屉。返回关闭函数；页面卸载时若抽屉仍打开会自动关闭。
-     */
-    function openDrawer(title: string, body: Node, footer: Node[], onClose: () => void): () => void {
-      const backdrop = h('div', { class: 'drawer-backdrop' });
-      const panel = h(
-        'aside',
-        { class: 'drawer', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
-        h(
-          'div',
-          { class: 'drawer-head' },
-          h('h2', null, title),
-          h('button', { class: 'close-btn', type: 'button', 'aria-label': '关闭', onClick: () => close() }, '×'),
-        ),
-        body,
-        h('div', { class: 'drawer-foot' }, ...footer),
-      );
-      backdrop.addEventListener('click', () => close());
-      document.body.append(backdrop, panel);
-      document.body.classList.add('no-scroll');
-      requestAnimationFrame(() => {
-        backdrop.classList.add('open');
-        panel.classList.add('open');
-      });
-      const onKey = (e: KeyboardEvent) => {
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          close();
-        }
-      };
-      document.addEventListener('keydown', onKey);
-
-      let closed = false;
-      const close = () => {
-        if (closed) return;
-        closed = true;
-        document.removeEventListener('keydown', onKey);
-        backdrop.classList.remove('open');
-        panel.classList.remove('open');
-        document.body.classList.remove('no-scroll');
-        window.setTimeout(() => {
-          backdrop.remove();
-          panel.remove();
-        }, 220);
-        onClose();
-      };
+      const close = () => drawer.close();
       closeDrawer = close;
-      return close;
+      window.setTimeout(() => nameInput.focus(), 60);
     }
 
     void reload();

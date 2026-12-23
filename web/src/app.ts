@@ -3,6 +3,7 @@ import { AUTH_REQUIRED_EVENT, ApiError, getAuthState, logout, type AuthState } f
 import { renderBlocked, renderBootError, renderLogin, renderSetup } from './auth-views';
 import { accountsPage } from './pages/accounts';
 import { overviewPage } from './pages/overview';
+import { pushPage } from './pages/push';
 import { rulesPage } from './pages/rules';
 import { runsPage } from './pages/runs';
 import { settingsPage } from './pages/settings';
@@ -13,6 +14,7 @@ const pages: RouteTable = {
   overview: overviewPage,
   accounts: accountsPage,
   rules: rulesPage,
+  push: pushPage,
   runs: runsPage,
   settings: settingsPage,
 };

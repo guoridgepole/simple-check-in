@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use crate::push;
 use crate::runner::{self, Pace};
 use crate::schedule;
 use crate::sites;
@@ -224,8 +225,9 @@ pub fn persist_outcome(state: &Arc<AppState>, account_id: &str, record: &RunReco
 }
 
 /// 网络错误的重试安排：`attempt` 为本次是第几次尝试（首次为 1）。
+/// 返回是否已安排重试（未安排即表示已达最大尝试次数）。
 #[unconfined]
-pub fn arrange_retry(state: &Arc<AppState>, account_id: &str, attempt: i64) {
+pub fn arrange_retry(state: &Arc<AppState>, account_id: &str, attempt: i64) -> bool {
     let config = state.config();
     let rule = config
         .account_index(account_id)
@@ -233,7 +235,7 @@ pub fn arrange_retry(state: &Arc<AppState>, account_id: &str, attempt: i64) {
         .map(|a| config.rule_for(a).clone());
     let rule = match rule {
         Some(r) => r,
-        None => return,
+        None => return false,
     };
     let mut sched = state.sched.lock();
     drop_retry(&mut sched, account_id);
@@ -246,9 +248,36 @@ pub fn arrange_retry(state: &Arc<AppState>, account_id: &str, attempt: i64) {
             at: state.now().wrapping_add(backoff.wrapping_mul(60)),
         });
         println!("[sched] 网络错误，第 {} 次尝试将在 {} 分钟后进行", attempt + 1, backoff);
+        true
     } else {
         println!("[sched] 网络错误，已达最大尝试次数 {}", rule.retry_max_attempts);
+        false
     }
+}
+
+/// 运行结束后向订阅了该结果的已启用推送渠道发送消息（后台线程，不阻塞调度）。
+#[unconfined]
+pub fn notify_push(state: &Arc<AppState>, record: &RunRecord) {
+    let snapshot = state.clone();
+    let owned = record.clone();
+    let spawned = std::thread::Builder::new().spawn(move || notify_push_sync(&snapshot, &owned));
+    if spawned.is_err() {
+        println!("[push] 无法启动推送线程，跳过本次推送");
+    }
+}
+
+/// 同步推送（CLI `--once` 使用，保证进程退出前发送完成）。
+#[unconfined]
+pub fn notify_push_sync(state: &Arc<AppState>, record: &RunRecord) {
+    let config = state.config();
+    if config.push.channels.is_empty() {
+        return;
+    }
+    let tz = match config.account_index(&record.account_id).and_then(|i| config.accounts.get(i)) {
+        Some(a) => config.rule_for(a).tz_offset_minutes,
+        None => config.default_rule.tz_offset_minutes,
+    };
+    push::notify_run(&config.push.channels, &config.settings.proxy_host, record, tz, state.now());
 }
 
 #[unconfined]
@@ -295,11 +324,16 @@ pub fn run_one(state: &Arc<AppState>, account_id: &str, trigger: &str, attempt: 
 
     persist_outcome(state, &account.id, &record);
 
-    if outcome.network_error {
-        arrange_retry(state, &account.id, if attempt > 0 { attempt } else { 1 });
+    // 网络错误且还会自动重试：等重试结束再推送最终结果；否则立即推送。
+    let will_retry = if outcome.network_error {
+        arrange_retry(state, &account.id, if attempt > 0 { attempt } else { 1 })
     } else {
         let mut sched = state.sched.lock();
         drop_retry(&mut sched, &account.id);
+        false
+    };
+    if !will_retry {
+        notify_push(state, &record);
     }
 
     schedule_next(state, &account.id);

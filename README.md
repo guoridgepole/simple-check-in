@@ -1,10 +1,11 @@
 # simple-check-in（简单签到）
 
-按**签到类型**管理多个账号的自动签到应用。V1 支持「什么值得买」App 端接口，提供网页管理界面，用于维护账号 Cookie、签到时间规则与运行记录。新增签到类型时在 `src/sites.rt` 登记并实现对应流程。
+按**签到类型**管理多个账号的自动签到应用。V1 支持「什么值得买」App 端接口，提供网页管理界面，用于维护账号 Cookie、签到时间规则、运行记录与推送渠道（钉钉群机器人）。新增签到类型时在 `src/sites.rt` 登记并实现对应流程；新增推送方式时在 `src/push.rt` 登记（见 [docs/push.md](docs/push.md)）。
 
 服务端使用 [Rattle](https://github.com/anthropics/rattle) 编写（`src/*.rt`），契约与证明位于 `specs/`、`proofs/`；发布必须通过 Bazel 验证构建。TLS 与出网由 nginx 承担。
 
 - 管理 API 契约：[docs/api.md](docs/api.md)
+- 推送渠道配置与扩展：[docs/push.md](docs/push.md)
 - 什么值得买 App 端协议笔记：[docs/smzdm-protocol.md](docs/smzdm-protocol.md)
 
 ## 前置条件
@@ -72,6 +73,8 @@ cd deploy && docker compose up -d --build      # 启动（数据在 ./data）
   `settings.auth_password_hash` 置为空串（或删除这两个字段），重启服务后从局域网/本机打开页面，
   重新设置管理员账号和密码。该操作等同于回到首次初始化状态。
 - **Cookie 更新**：账号标记「需重新登录」后，在「账号 → 编辑」粘贴新 Cookie 保存，再点「测试连接」确认。
+- **推送**：在「推送」页新增钉钉群机器人（Webhook + 可选加签密钥），勾选要推送的结果；保存后点「测试」
+  立即发送一条测试消息。Webhook 与密钥保存后只显示末 4 位；推送结果见进程日志中的 `[push]` 行。
 - **日志**：`docker logs -f simple-check-in`（不含凭据）。
 - **手动执行一次**：页面「立即签到」，或 `docker exec simple-check-in /usr/local/bin/simple-check-in --once <账号id> --data-dir /data`。
 - **升级**：`git pull && deploy/build.sh --web && cd deploy && docker compose up -d --build`。

@@ -140,6 +140,62 @@ export function resultList(rows: Array<[string, Node | string]>): HTMLElement {
   );
 }
 
+// ---------- 右侧抽屉 ----------
+
+export interface DrawerHandle {
+  readonly panel: HTMLElement;
+  close(): void;
+}
+
+/**
+ * 右侧抽屉（表单编辑用）：遮罩、Esc 关闭、页面锁定滚动。
+ * 返回句柄；`onClose` 在抽屉关闭（含页面卸载时主动关闭）后调用，用于清理页面持有的引用。
+ */
+export function openDrawer(title: string, body: Node, footer: Node[], onClose?: () => void): DrawerHandle {
+  const backdrop = h('div', { class: 'drawer-backdrop' });
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    document.removeEventListener('keydown', onKey);
+    backdrop.classList.remove('open');
+    panel.classList.remove('open');
+    document.body.classList.remove('no-scroll');
+    window.setTimeout(() => {
+      backdrop.remove();
+      panel.remove();
+    }, 220);
+    onClose?.();
+  };
+  const panel = h(
+    'aside',
+    { class: 'drawer', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
+    h(
+      'div',
+      { class: 'drawer-head' },
+      h('h2', null, title),
+      h('button', { class: 'close-btn', type: 'button', 'aria-label': '关闭', onClick: () => close() }, '×'),
+    ),
+    body,
+    h('div', { class: 'drawer-foot' }, ...footer),
+  );
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      close();
+    }
+  };
+  backdrop.addEventListener('click', () => close());
+  document.body.append(backdrop, panel);
+  document.body.classList.add('no-scroll');
+  requestAnimationFrame(() => {
+    backdrop.classList.add('open');
+    panel.classList.add('open');
+  });
+  document.addEventListener('keydown', onKey);
+  return { panel, close };
+}
+
 // ---------- 页面骨架 ----------
 
 export function pageHead(title: string, subtitle?: string, ...actions: Child[]): HTMLElement {

@@ -1,0 +1,35 @@
+//! HMAC-SHA256（RFC 2104）。用于 PBKDF2 口令派生与钉钉机器人加签。
+
+use crate::crypto::sha256;
+
+/// 计算 HMAC-SHA256（32 字节）。
+#[unconfined]
+pub fn sha256_hmac(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha256::sha256(key);
+        let mut i = 0usize;
+        while i < 32 {
+            k[i] = hashed[i];
+            i += 1;
+        }
+    } else {
+        let mut i = 0usize;
+        while i < key.len() {
+            k[i] = key[i];
+            i += 1;
+        }
+    }
+    let mut inner: Vec<u8> = Vec::with_capacity(64 + message.len());
+    let mut outer: Vec<u8> = Vec::with_capacity(64 + 32);
+    let mut i = 0usize;
+    while i < 64 {
+        inner.push(k[i] ^ 0x36);
+        outer.push(k[i] ^ 0x5c);
+        i += 1;
+    }
+    inner.extend_from_slice(message);
+    let inner_hash = sha256::sha256(&inner);
+    outer.extend_from_slice(&inner_hash);
+    sha256::sha256(&outer)
+}

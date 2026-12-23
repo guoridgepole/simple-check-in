@@ -1,0 +1,457 @@
+//! 推送渠道注册表、配置模型与签到结果通知。
+//!
+//! 新增一种推送方式时：
+//! 1. 新建 `src/push/<kind>.rt`，实现字段声明、校验与发送；
+//! 2. 在 `KINDS` 登记 kind 与中文标签，并在 `fields`、`validate_channel`、`send` 增加分支；
+//! 3. 前端按 `GET /api/push` 返回的字段声明动态渲染表单，无需为每种渠道单独改页面。
+
+use crate::json::Json;
+use crate::sites;
+use crate::store::RunRecord;
+use crate::time;
+
+pub mod dingtalk;
+
+/// 支持的推送方式（kind, 中文标签）。
+pub const KINDS: [(&str, &str); 1] = [("dingtalk", "钉钉机器人")];
+
+/// 签到结果事件（event, 中文标签）。
+pub const EVENTS: [(&str, &str); 4] = [
+    ("success", "签到成功"),
+    ("partial", "部分成功"),
+    ("failed", "签到失败"),
+    ("needs_relogin", "需重新登录"),
+];
+
+/// 新增渠道默认订阅全部事件。
+#[unconfined]
+pub fn default_events() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < EVENTS.len() {
+        out.push(EVENTS[i].0.to_string());
+        i += 1;
+    }
+    out
+}
+
+/// 渠道配置字段声明（由 API 返回给前端渲染表单）。
+#[derive(Debug, Clone, Copy, Drop)]
+pub struct FieldSpec {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub required: bool,
+    /// 凭据字段：读取时脱敏（脱敏导出会隐藏全部渠道配置值）。
+    pub secret: bool,
+    pub placeholder: &'static str,
+    pub hint: &'static str,
+}
+
+/// 某推送方式的配置字段。
+#[unconfined]
+pub fn fields(kind: &str) -> Vec<FieldSpec> {
+    match kind {
+        "dingtalk" => dingtalk::fields(),
+        _ => Vec::new(),
+    }
+}
+
+/// 字段声明的 API JSON：`[{key,label,required,secret,placeholder,hint}]`，前端据此渲染表单。
+#[unconfined]
+pub fn fields_json(kind: &str) -> Json {
+    let mut items = Vec::new();
+    for f in fields(kind) {
+        let mut o = Json::obj();
+        o.set("key", Json::Str(f.key.to_string()));
+        o.set("label", Json::Str(f.label.to_string()));
+        o.set("required", Json::Bool(f.required));
+        o.set("secret", Json::Bool(f.secret));
+        o.set("placeholder", Json::Str(f.placeholder.to_string()));
+        o.set("hint", Json::Str(f.hint.to_string()));
+        items.push(o);
+    }
+    Json::Arr(items)
+}
+
+/// 字段的中文标签；未知键原样返回。
+#[unconfined]
+pub fn field_label<'a>(kind: &str, key: &'a str) -> &'a str {
+    for f in fields(kind) {
+        if f.key == key {
+            return f.label;
+        }
+    }
+    key
+}
+
+/// 是否为脱敏占位值（`****xxxx`）。
+#[unconfined]
+pub fn is_masked(value: &str) -> bool {
+    value.starts_with("****")
+}
+
+/// 配置项是否属于凭据（未知项按凭据处理，避免误泄露）。
+#[unconfined]
+pub fn is_secret_field(kind: &str, key: &str) -> bool {
+    let fs = fields(kind);
+    let mut i = 0usize;
+    while i < fs.len() {
+        if fs[i].key == key {
+            return fs[i].secret;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[unconfined]
+pub fn supported(kind: &str) -> bool {
+    let mut i = 0usize;
+    while i < KINDS.len() {
+        if KINDS[i].0 == kind {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[unconfined]
+pub fn label<'a>(kind: &'a str) -> &'a str {
+    let mut i = 0usize;
+    while i < KINDS.len() {
+        if KINDS[i].0 == kind {
+            return KINDS[i].1;
+        }
+        i += 1;
+    }
+    kind
+}
+
+#[unconfined]
+pub fn event_label<'a>(event: &'a str) -> &'a str {
+    let mut i = 0usize;
+    while i < EVENTS.len() {
+        if EVENTS[i].0 == event {
+            return EVENTS[i].1;
+        }
+        i += 1;
+    }
+    event
+}
+
+/// 事件列表校验：非空、不重复、均为已知事件。
+#[unconfined]
+pub fn validate_events(events: &[String]) -> Result<(), String> {
+    if events.is_empty() {
+        return Err("至少选择一个推送事件".to_string());
+    }
+    let mut i = 0usize;
+    while i < events.len() {
+        let mut known = false;
+        let mut k = 0usize;
+        while k < EVENTS.len() {
+            if EVENTS[k].0 == events[i] {
+                known = true;
+                break;
+            }
+            k += 1;
+        }
+        if !known {
+            return Err(format!("未知的推送事件：{}", events[i]));
+        }
+        let mut j = 0usize;
+        while j < i {
+            if events[j] == events[i] {
+                return Err(format!("推送事件重复：{}", events[i]));
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Drop)]
+pub struct PushChannel {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub enabled: bool,
+    pub events: Vec<String>,
+    /// 渠道配置（如 webhook / secret），按 `fields(kind)` 声明的键保存。
+    pub config: Vec<(String, String)>,
+}
+
+impl PushChannel {
+    #[unconfined]
+    pub fn config_get(&self, key: &str) -> String {
+        let mut i = 0usize;
+        while i < self.config.len() {
+            if self.config[i].0 == key {
+                return self.config[i].1.clone();
+            }
+            i += 1;
+        }
+        String::new()
+    }
+
+    #[unconfined]
+    pub fn config_set(&mut self, key: &str, value: &str) {
+        let mut i = 0usize;
+        while i < self.config.len() {
+            if self.config[i].0 == key {
+                self.config[i].1 = value.to_string();
+                return;
+            }
+            i += 1;
+        }
+        self.config.push((key.to_string(), value.to_string()));
+    }
+
+    #[unconfined]
+    pub fn has_event(&self, state: &str) -> bool {
+        let mut i = 0usize;
+        while i < self.events.len() {
+            if self.events[i] == state {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+}
+
+/// 渠道整体校验（由配置校验与 API 写入共用）。
+#[unconfined]
+pub fn validate_channel(ch: &PushChannel) -> Result<(), String> {
+    if ch.id.trim().is_empty() {
+        return Err("推送渠道缺少 id".to_string());
+    }
+    if ch.name.trim().is_empty() {
+        return Err("请填写推送渠道名称".to_string());
+    }
+    if ch.name.chars().count() > 64 {
+        return Err("推送渠道名称最多 64 个字符".to_string());
+    }
+    if !supported(&ch.kind) {
+        return Err(format!("暂不支持的推送方式：{}", ch.kind));
+    }
+    validate_events(&ch.events)?;
+    let fs = fields(&ch.kind);
+    let mut i = 0usize;
+    while i < ch.config.len() {
+        let key = &ch.config[i].0;
+        let mut known = false;
+        let mut k = 0usize;
+        while k < fs.len() {
+            if fs[k].key == key.as_str() {
+                known = true;
+                break;
+            }
+            k += 1;
+        }
+        if !known {
+            return Err(format!("未知的配置项：{}", key));
+        }
+        let mut j = 0usize;
+        while j < i {
+            if ch.config[j].0 == *key {
+                return Err(format!("配置项重复：{}", key));
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    match ch.kind.as_str() {
+        "dingtalk" => dingtalk::validate(ch),
+        other => Err(format!("暂不支持的推送方式：{}", other)),
+    }
+}
+
+/// 保存到 config.json 的原始 JSON。
+#[unconfined]
+pub fn to_json(ch: &PushChannel) -> Json {
+    let mut o = Json::obj();
+    o.set("id", Json::Str(ch.id.clone()));
+    o.set("kind", Json::Str(ch.kind.clone()));
+    o.set("name", Json::Str(ch.name.clone()));
+    o.set("enabled", Json::Bool(ch.enabled));
+    let mut events = Vec::new();
+    for e in &ch.events {
+        events.push(Json::Str(e.clone()));
+    }
+    o.set("events", Json::Arr(events));
+    let mut config = Json::obj();
+    for (k, v) in &ch.config {
+        config.set(k, Json::Str(v.clone()));
+    }
+    o.set("config", config);
+    o
+}
+
+/// API 视图：凭据字段脱敏。
+#[unconfined]
+pub fn channel_view(ch: &PushChannel) -> Json {
+    let mut o = Json::obj();
+    o.set("id", Json::Str(ch.id.clone()));
+    o.set("kind", Json::Str(ch.kind.clone()));
+    o.set("kind_label", Json::Str(label(&ch.kind).to_string()));
+    o.set("name", Json::Str(ch.name.clone()));
+    o.set("enabled", Json::Bool(ch.enabled));
+    let mut events = Vec::new();
+    for e in &ch.events {
+        events.push(Json::Str(e.clone()));
+    }
+    o.set("events", Json::Arr(events));
+    let mut config = Json::obj();
+    for (k, v) in &ch.config {
+        let shown = if is_secret_field(&ch.kind, k) { mask_secret(v) } else { v.clone() };
+        config.set(k, Json::Str(shown));
+    }
+    o.set("config", config);
+    o
+}
+
+#[unconfined]
+pub fn mask_secret(secret: &str) -> String {
+    if secret.is_empty() {
+        return String::new();
+    }
+    let tail: String = secret.chars().rev().take(4).collect::<Vec<char>>().into_iter().rev().collect();
+    format!("****{}", tail)
+}
+
+/// 从 config.json 读取渠道（原样保留字段，与账号一致；API 写入时已去除首尾空白）；
+/// 缺省事件为全部事件。
+#[unconfined]
+pub fn channel_from_json(v: &Json) -> Result<PushChannel, String> {
+    let kind = v.get("kind").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
+    let mut events: Vec<String> = Vec::new();
+    match v.get("events").and_then(|x| x.as_arr()) {
+        Some(list) => {
+            for item in list {
+                match item.as_str() {
+                    Some(s) => events.push(s.to_string()),
+                    None => return Err("推送事件必须为字符串数组".to_string()),
+                }
+            }
+        }
+        None => events = default_events(),
+    }
+    let mut config: Vec<(String, String)> = Vec::new();
+    if let Some(cfg) = v.get("config") {
+        match cfg.as_obj() {
+            Some(entries) => {
+                for (k, val) in entries {
+                    match val.as_str() {
+                        Some(s) => config.push((k.clone(), s.to_string())),
+                        None => return Err(format!("推送配置项 {} 必须为字符串", k)),
+                    }
+                }
+            }
+            None => return Err("推送 config 必须为对象".to_string()),
+        }
+    }
+    Ok(PushChannel { id, kind, name, enabled, events, config })
+}
+
+/// 按 kind 分发发送；未知 kind 返回错误。
+#[unconfined]
+pub fn send(ch: &PushChannel, proxy_host: &str, now_unix: i64, content: &str) -> Result<(), String> {
+    match ch.kind.as_str() {
+        "dingtalk" => dingtalk::send(ch, proxy_host, now_unix, content),
+        other => Err(format!("暂不支持的推送方式：{}", other)),
+    }
+}
+
+/// 测试消息正文。
+#[unconfined]
+pub fn test_message(channel_name: &str, now_unix: i64) -> String {
+    format!(
+        "【简单签到】推送测试\n渠道：{}\n时间：{}\n这是一条测试消息，收到即表示推送配置成功。",
+        channel_name,
+        time::format_local(now_unix, 480)
+    )
+}
+
+/// 运行结果消息正文（不含任何凭据）。
+#[unconfined]
+pub fn format_run_message(record: &RunRecord, tz_offset_minutes: i32) -> String {
+    let mut text = format!("【简单签到】{} {}", record.account_name, event_label(&record.state));
+    text.push_str(&format!("\n类型：{}", sites::label(&record.kind)));
+    text.push_str(&format!("\n触发：{}", trigger_label(&record.trigger)));
+    text.push_str(&format!("\n时间：{}", time::format_local(record.finished_at, tz_offset_minutes)));
+    if !record.summary.trim().is_empty() {
+        text.push_str(&format!("\n摘要：{}", record.summary));
+    }
+    text.push_str(&format!("\n记录：{}", record.id));
+    text
+}
+
+#[unconfined]
+fn trigger_label(trigger: &str) -> &str {
+    match trigger {
+        "schedule" => "定时",
+        "manual" => "手动",
+        "catch_up" => "补跑",
+        "retry" => "网络重试",
+        other => other,
+    }
+}
+
+/// 依次发送匹配事件的已启用渠道；单个渠道失败只记录日志，不影响签到结果。
+#[unconfined]
+pub fn notify_run(channels: &[PushChannel], proxy_host: &str, record: &RunRecord, tz_offset_minutes: i32, now_unix: i64) {
+    if record.state == "running" {
+        return;
+    }
+    let content = format_run_message(record, tz_offset_minutes);
+    let mut i = 0usize;
+    while i < channels.len() {
+        let ch = &channels[i];
+        if ch.enabled && ch.has_event(&record.state) {
+            match send(ch, proxy_host, now_unix, &content) {
+                Ok(()) => println!("[push] 已推送「{}」到「{}」", record.account_name, ch.name),
+                Err(e) => println!("[push] 推送到「{}」失败：{}", ch.name, e),
+            }
+        }
+        i += 1;
+    }
+}
+
+/// 导入配置时恢复脱敏值：按渠道 id 与字段名取当前配置中的真实值。
+#[unconfined]
+pub fn restore_masked_config(incoming: Vec<PushChannel>, existing: &[PushChannel]) -> Vec<PushChannel> {
+    let mut out: Vec<PushChannel> = Vec::with_capacity(incoming.len());
+    for ch in incoming {
+        let mut ch = ch;
+        let mut old: Option<&PushChannel> = None;
+        for c in existing {
+            if c.id == ch.id {
+                old = Some(c);
+                break;
+            }
+        }
+        match old {
+            Some(prev) => {
+                let mut config: Vec<(String, String)> = Vec::with_capacity(ch.config.len());
+                for (key, value) in ch.config {
+                    if is_masked(&value) {
+                        let real = prev.config_get(&key);
+                        config.push((key, real));
+                    } else {
+                        config.push((key, value));
+                    }
+                }
+                ch.config = config;
+            }
+            None => {}
+        }
+        out.push(ch);
+    }
+    out
+}

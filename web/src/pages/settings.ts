@@ -41,7 +41,7 @@ export const settingsPage: Page = {
     const exportBtn = btn('导出配置', { onClick: () => void doExport() });
     const fileInput = h('input', { type: 'file', accept: 'application/json,.json', class: 'hidden', onChange: () => void doImport() });
     const importBtn = btn('导入配置', { onClick: () => fileInput.click() });
-    const importHint = h('p', { class: 'muted', style: { fontSize: '12px', margin: '6px 0 0' } }, '导入会覆盖当前全部账号、规则与设置，请先导出备份。');
+    const importHint = h('p', { class: 'muted', style: { fontSize: '12px', margin: '6px 0 0' } }, '导入会覆盖当前全部账号、规则、设置与推送渠道（文件不含推送配置时保留现有渠道），请先导出备份。');
     const egressField = field('egress_base', egressBase, '出网代理（nginx /egress）的地址');
     egressField.classList.add('span-2');
 
@@ -127,7 +127,7 @@ export const settingsPage: Page = {
           h(
             'div',
             { class: 'checkbox-row', style: { marginBottom: '10px' } },
-            h('label', { class: 'checkbox' }, redactInput, '导出时脱敏 Cookie / sk（仅保留末 4 位），且不包含登录密码哈希'),
+            h('label', { class: 'checkbox' }, redactInput, '导出时脱敏 Cookie / sk / 推送渠道配置（仅保留末 4 位），且不包含登录密码哈希'),
           ),
           h('div', { class: 'card-actions', style: { marginTop: 0 } }, exportBtn, importBtn, fileInput),
           importHint,
@@ -273,7 +273,7 @@ export const settingsPage: Page = {
         title: `导入「${file.name}」？`,
         message:
           count !== null
-            ? `文件包含 ${count} 个账号。导入会覆盖当前全部账号、规则与安全设置（脱敏导出的密码哈希为空，会保留当前登录密码），运行记录将被清空。确定继续？`
+            ? `文件包含 ${count} 个账号。导入会覆盖当前全部账号、规则、安全设置与推送渠道（脱敏导出的密码哈希为空，会保留当前登录密码），运行记录将被清空。确定继续？`
             : '无法识别文件中的账号数量。导入会覆盖当前全部配置，确定继续？',
         confirmText: '导入并覆盖',
         danger: true,

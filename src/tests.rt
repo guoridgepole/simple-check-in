@@ -5,10 +5,13 @@
 use std::net::IpAddr;
 
 use crate::auth;
-use crate::crypto::{base64, des, hex, md5, sha256};
+use crate::config::Config;
+use crate::crypto::{base64, des, hex, hmac, md5, sha256};
 use crate::json::{self, Json};
+use crate::push::{self, dingtalk};
 use crate::schedule;
 use crate::smzdm::{cookie, model, sign, sk};
+use crate::store::{RunRecord, STATE_FAILED, STATE_SUCCESS};
 use crate::time;
 use crate::util::httpdate;
 use crate::vectors::CRYPTO_VECTORS_JSON;
@@ -16,6 +19,30 @@ use crate::vectors::CRYPTO_VECTORS_JSON;
 fn vectors() -> Json {
     json::parse(CRYPTO_VECTORS_JSON).expect("vectors json")
 }
+
+/// 测试用钉钉渠道。
+#[unconfined]
+fn dingtalk_channel(id: &str, config: &[(&str, &str)], events: &[&str]) -> push::PushChannel {
+    let mut ev: Vec<String> = Vec::new();
+    for e in events {
+        ev.push(e.to_string());
+    }
+    let mut cfg: Vec<(String, String)> = Vec::new();
+    for (k, v) in config {
+        cfg.push((k.to_string(), v.to_string()));
+    }
+    push::PushChannel {
+        id: id.to_string(),
+        kind: "dingtalk".to_string(),
+        name: "运维群".to_string(),
+        enabled: true,
+        events: ev,
+        config: cfg,
+    }
+}
+
+const WEBHOOK: &str = "https://oapi.dingtalk.com/robot/send?access_token=TOKEN123";
+const ALL_EVENTS: [&str; 4] = ["success", "partial", "failed", "needs_relogin"];
 
 #[test]
 fn md5_sha256_vectors() {
@@ -225,6 +252,210 @@ fn password_hash_and_verify() {
     assert!(auth::constant_time_eq("abc", "abc"));
     assert!(!auth::constant_time_eq("abc", "abd"));
     assert!(!auth::constant_time_eq("abc", "abcd"));
+}
+
+#[test]
+#[unconfined]
+fn hmac_sha256_rfc4231() {
+    // RFC 4231 §4 的测试向量（含 131 字节长密钥 → 先对密钥做 SHA-256）。
+    let mut cases: Vec<(Vec<u8>, Vec<u8>, String)> = Vec::new();
+    cases.push((vec![0x0b; 20], b"Hi There".to_vec(), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7".to_string()));
+    cases.push((
+        b"Jefe".to_vec(),
+        b"what do ya want for nothing?".to_vec(),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843".to_string(),
+    ));
+    cases.push((vec![0xaa; 20], vec![0xdd; 50], "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe".to_string()));
+    cases.push((
+        vec![0xaa; 131],
+        b"Test Using Larger Than Block-Size Key - Hash Key First".to_vec(),
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54".to_string(),
+    ));
+    for (key, data, expected) in cases.iter() {
+        assert_eq!(hex::encode_lower(&hmac::sha256_hmac(key, data)), expected.as_str());
+    }
+}
+
+#[test]
+#[unconfined]
+fn dingtalk_sign_urlencode_and_request_path() {
+    // 期望值由 Node crypto 独立计算：HMAC-SHA256(secret, ts + "\n" + secret) → Base64 → URL 编码。
+    let secret = "SEC0123456789abcdefghijklmnopqrstuvwxyzABCDEF";
+    assert_eq!(dingtalk::sign(secret, 1767501000000), "DVMdfaMjfmrpGsoN%2FoLP3RzwyOLlvPQCAYP9Cm4ur48%3D");
+    assert_eq!(dingtalk::sign(secret, 1603910898000), "6EmViqwCwOlq5b3eFZMIqcYSOuXeGvUoVMsE58cUIGw%3D");
+    assert_eq!(dingtalk::sign("SECtest", 1700000000000), "aZLLrriXgn05YbwaGR7knYsLeJADjr9NwLaNNKpxh4g%3D");
+
+    assert_eq!(dingtalk::url_encode("a b+c/d=e?f&g~h-i_j.k"), "a%20b%2Bc%2Fd%3De%3Ff%26g~h-i_j.k");
+    assert_eq!(dingtalk::url_encode("中文 +/"), "%E4%B8%AD%E6%96%87%20%2B%2F");
+    assert_eq!(dingtalk::url_encode(""), "");
+
+    // 发往本机 nginx 的路径：去掉 https://oapi.dingtalk.com/ 前缀并保留查询串；有密钥时附加 timestamp 与 sign。
+    assert_eq!(
+        dingtalk::request_path(WEBHOOK, "", 1767501000),
+        "/egress/dingtalk/robot/send?access_token=TOKEN123"
+    );
+    assert_eq!(
+        dingtalk::request_path(WEBHOOK, secret, 1767501000),
+        "/egress/dingtalk/robot/send?access_token=TOKEN123&timestamp=1767501000000&sign=DVMdfaMjfmrpGsoN%2FoLP3RzwyOLlvPQCAYP9Cm4ur48%3D"
+    );
+}
+
+#[test]
+#[unconfined]
+fn push_channel_validation() {
+    // 缺少 Webhook
+    assert!(push::validate_channel(&dingtalk_channel("push_1", &[], &ALL_EVENTS)).is_err());
+    // 合法
+    assert!(push::validate_channel(&dingtalk_channel("push_1", &[("webhook", WEBHOOK)], &ALL_EVENTS)).is_ok());
+    assert!(push::validate_channel(&dingtalk_channel("push_1", &[("webhook", WEBHOOK), ("secret", "SECabc")], &ALL_EVENTS)).is_ok());
+    // 非钉钉域名 / 缺 access_token / 含空白
+    assert!(push::validate_channel(&dingtalk_channel("push_1", &[("webhook", "https://evil.example.com/robot/send?access_token=x")], &ALL_EVENTS)).is_err());
+    assert!(push::validate_channel(&dingtalk_channel("push_1", &[("webhook", "http://oapi.dingtalk.com/robot/send?access_token=x")], &ALL_EVENTS)).is_err());
+    assert!(push::validate_channel(&dingtalk_channel("push_1", &[("webhook", "https://oapi.dingtalk.com/robot/send")], &ALL_EVENTS)).is_err());
+    assert!(push::validate_channel(&dingtalk_channel("push_1", &[("webhook", "https://oapi.dingtalk.com/robot/send?access_token=a b")], &ALL_EVENTS)).is_err());
+    // 未知配置项
+    assert!(push::validate_channel(&dingtalk_channel("push_1", &[("webhook", WEBHOOK), ("foo", "bar")], &ALL_EVENTS)).is_err());
+    // 事件：空 / 未知 / 重复
+    assert!(push::validate_channel(&dingtalk_channel("push_1", &[("webhook", WEBHOOK)], &[])).is_err());
+    assert!(push::validate_channel(&dingtalk_channel("push_1", &[("webhook", WEBHOOK)], &["bogus"])).is_err());
+    assert!(push::validate_channel(&dingtalk_channel("push_1", &[("webhook", WEBHOOK)], &["failed", "failed"])).is_err());
+    assert!(push::validate_channel(&dingtalk_channel("push_1", &[("webhook", WEBHOOK)], &["failed"])).is_ok());
+    // 名称 / id / 方式
+    let mut ch = dingtalk_channel("push_1", &[("webhook", WEBHOOK)], &ALL_EVENTS);
+    ch.name = String::new();
+    assert!(push::validate_channel(&ch).is_err());
+    ch.name = "运维群".to_string();
+    ch.id = String::new();
+    assert!(push::validate_channel(&ch).is_err());
+    ch.id = "push_1".to_string();
+    ch.kind = "telegram".to_string();
+    assert!(push::validate_channel(&ch).is_err());
+    assert!(!push::supported("telegram"));
+    assert_eq!(push::label("dingtalk"), "钉钉机器人");
+    assert_eq!(push::label("other"), "other");
+    assert_eq!(push::event_label("needs_relogin"), "需重新登录");
+}
+
+#[test]
+#[unconfined]
+fn push_channel_json_mask_and_restore() {
+    let mut ch = dingtalk_channel("push_00000001", &[("webhook", WEBHOOK), ("secret", "SECabcdef")], &["failed", "needs_relogin"]);
+    ch.enabled = false;
+    ch.name = " 运维群 ".to_string();
+    // JSON 往返
+    let json = push::to_json(&ch);
+    let back = push::channel_from_json(&json).expect("channel json");
+    assert_eq!(back, ch);
+    // 缺省 events → 全部事件
+    let mut minimal = Json::obj();
+    minimal.set("kind", Json::Str("dingtalk".to_string()));
+    minimal.set("name", Json::Str("x".to_string()));
+    let parsed = push::channel_from_json(&minimal).expect("minimal");
+    assert_eq!(parsed.events.len(), push::EVENTS.len());
+    assert_eq!(parsed.config.len(), 0);
+    // config 非对象 → 错误
+    let mut bad = Json::obj();
+    bad.set("config", Json::Int(1));
+    assert!(push::channel_from_json(&bad).is_err());
+
+    // API 视图脱敏：只保留末 4 位；非凭据字段按声明原样（钉钉全部为凭据）
+    let view = push::channel_view(&ch);
+    assert_eq!(view.get("kind_label").and_then(|x| x.as_str()), Some("钉钉机器人"));
+    assert_eq!(view.get("config").and_then(|c| c.get("webhook")).and_then(|x| x.as_str()), Some("****N123"));
+    assert_eq!(view.get("config").and_then(|c| c.get("secret")).and_then(|x| x.as_str()), Some("****cdef"));
+    assert!(push::is_secret_field("dingtalk", "webhook"));
+    assert!(push::is_secret_field("dingtalk", "unknown_key"));
+    assert_eq!(push::mask_secret(""), "");
+    assert!(push::is_masked("****N123"));
+    assert!(!push::is_masked("0123"));
+    assert_eq!(push::field_label("dingtalk", "secret"), "加签密钥");
+    assert_eq!(push::field_label("dingtalk", "nope"), "nope");
+
+    // 字段声明：两个必填属性正确
+    let fields = push::fields_json("dingtalk");
+    let list = fields.as_arr().expect("fields array");
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].get("key").and_then(|x| x.as_str()), Some("webhook"));
+    assert_eq!(list[0].get("required").and_then(|x| x.as_bool()), Some(true));
+    assert_eq!(list[1].get("key").and_then(|x| x.as_str()), Some("secret"));
+    assert_eq!(list[1].get("required").and_then(|x| x.as_bool()), Some(false));
+
+    // 导入脱敏导出：按渠道 id + 字段名取回原值；新值覆盖；未知渠道保持原样
+    let mut masked_in = ch.clone();
+    masked_in.config_set("webhook", "****N123");
+    masked_in.config_set("secret", "****cdef");
+    let mut changed = ch.clone();
+    changed.config_set("webhook", "https://oapi.dingtalk.com/robot/send?access_token=NEW");
+    let mut fresh = ch.clone();
+    fresh.id = "push_ffffffff".to_string();
+    fresh.config_set("webhook", "****N123");
+    let existing = vec![ch.clone()];
+    let restored = push::restore_masked_config(vec![masked_in, changed, fresh], &existing);
+    assert_eq!(restored.len(), 3);
+    assert_eq!(restored[0].config_get("webhook"), WEBHOOK);
+    assert_eq!(restored[0].config_get("secret"), "SECabcdef");
+    assert_eq!(restored[1].config_get("webhook"), "https://oapi.dingtalk.com/robot/send?access_token=NEW");
+    assert_eq!(restored[2].config_get("webhook"), "****N123");
+
+    // config.json 往返：push.channels[] 保留，缺省为空
+    let mut config = Config::default_config();
+    config.push.channels.push(ch.clone());
+    let text = config.to_json();
+    let loaded = Config::from_json(&text).expect("config json");
+    assert_eq!(loaded.push.channels.len(), 1);
+    assert_eq!(loaded.push.channels[0], ch);
+    assert!(Config::from_json(&Config::default_config().to_json()).expect("empty config").push.channels.is_empty());
+    // 没有 id 的渠道自动补 id
+    let mut no_id = Json::obj();
+    no_id.set("kind", Json::Str("dingtalk".to_string()));
+    no_id.set("name", Json::Str("x".to_string()));
+    no_id.set("config", {
+        let mut c = Json::obj();
+        c.set("webhook", Json::Str(WEBHOOK.to_string()));
+        c
+    });
+    let mut cfg_json = Config::default_config().to_json();
+    let mut push_obj = Json::obj();
+    push_obj.set("channels", Json::Arr(vec![no_id]));
+    cfg_json.set("push", push_obj);
+    let with_id = Config::from_json(&cfg_json).expect("auto id");
+    let auto = with_id.push.channels.first().expect("auto id channel");
+    assert!(auto.id.starts_with("push_"));
+    assert!(with_id.validate().is_ok());
+}
+
+#[test]
+#[unconfined]
+fn push_run_message_and_event_filter() {
+    let now = time::from_local(2026, 12, 22, 9, 12, 0, 480);
+    let mut record = RunRecord::new("run_abc", "acc_1", "主账号", "smzdm", "schedule", "2026-12-22", now);
+    record.state = STATE_SUCCESS.to_string();
+    record.finished_at = now.wrapping_add(31);
+    record.summary = "签到成功 12 天，金币 340".to_string();
+    let text = push::format_run_message(&record, 480);
+    assert!(text.starts_with("【简单签到】主账号 签到成功"));
+    assert!(text.contains("类型：什么值得买"));
+    assert!(text.contains("触发：定时"));
+    assert!(text.contains("2026-12-22 09:12:31"));
+    assert!(text.contains("摘要：签到成功 12 天，金币 340"));
+    assert!(text.contains("记录：run_abc"));
+
+    // 只订阅 failed 的渠道不接收 success；running 状态一律不推送
+    let ch = dingtalk_channel("push_1", &[("webhook", WEBHOOK)], &["failed"]);
+    assert!(!ch.has_event(STATE_SUCCESS));
+    assert!(ch.has_event(STATE_FAILED));
+    record.state = "running".to_string();
+    assert!(push::format_run_message(&record, 480).contains("running"));
+
+    let test = push::test_message("运维群", now);
+    assert!(test.contains("【简单签到】推送测试"));
+    assert!(test.contains("渠道：运维群"));
+    assert!(test.contains("2026-12-22 09:12:00"));
+
+    // 事件校验的边界
+    assert!(push::validate_events(&[]).is_err());
+    let ok: Vec<String> = vec!["success".to_string(), "failed".to_string()];
+    assert!(push::validate_events(&ok).is_ok());
 }
 
 #[test]

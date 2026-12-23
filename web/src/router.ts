@@ -1,4 +1,4 @@
-/** hash 路由：#/overview、#/accounts、#/rules、#/runs、#/settings。 */
+/** hash 路由：#/overview、#/accounts、#/rules、#/push、#/runs、#/settings。 */
 import { h } from './dom';
 import { errorMessage } from './ui';
 

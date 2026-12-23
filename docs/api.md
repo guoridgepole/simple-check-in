@@ -206,6 +206,59 @@ Rattle 进程在 `127.0.0.1:8090` 提供 JSON API；nginx 把 `/api/` 反代到�
 `has_password`、`client_lan`、`listen`、`server_time`、`config_version`、`version` 只读。
 `PUT` 可只提交要修改的字段。
 
+### PushKind（推送方式）
+
+```json
+{
+  "kind": "dingtalk",
+  "label": "钉钉机器人",
+  "fields": [
+    { "key": "webhook", "label": "Webhook 地址", "required": true, "secret": true,
+      "placeholder": "https://oapi.dingtalk.com/robot/send?access_token=...",
+      "hint": "钉钉群 → 群设置 → 机器人 → 自定义机器人，复制 Webhook 地址" },
+    { "key": "secret", "label": "加签密钥", "required": false, "secret": true,
+      "placeholder": "SEC...", "hint": "机器人安全设置中的「加签」密钥；使用关键词或 IP 白名单时可留空" }
+  ]
+}
+```
+
+前端按 `fields` 动态渲染新增/编辑表单，因此新增推送方式只需后端登记（见 docs/push.md）。
+`secret=true` 的字段在读取接口中脱敏（`****` + 末 4 位，未设置为空串）。
+目前仅有 `dingtalk`（钉钉群机器人）。
+
+### PushChannel（推送渠道）
+
+```json
+{
+  "id": "push_7f3a9c21",
+  "kind": "dingtalk",
+  "kind_label": "钉钉机器人",
+  "name": "运维群",
+  "enabled": true,
+  "events": ["failed", "needs_relogin"],
+  "config": { "webhook": "****9f2a", "secret": "****cdef" }
+}
+```
+
+- `events`：订阅的运行结果，取值 `success` | `partial` | `failed` | `needs_relogin`（非空、不重复）。
+  每次签到运行结束后（自动重试的中间网络失败除外），向所有「已启用」且订阅了该结果的渠道发送一条消息。
+- `config`：按 `PushKind.fields` 声明的键值；钉钉为 `webhook`（必填，须以
+  `https://oapi.dingtalk.com/robot/send?` 开头且含 `access_token`）与 `secret`（可选，加签密钥）。
+
+### PushChannelInput（新增/修改推送渠道）
+
+```json
+{ "kind": "dingtalk", "name": "运维群", "enabled": true, "events": ["failed"], "config": { "webhook": "https://oapi.dingtalk.com/robot/send?access_token=..." }, "clear_fields": ["secret"] }
+```
+
+- `kind`：仅创建时必填；修改时传入不同的值返回 400。
+- `name`：必填，≤64 字符。`enabled`：可省略（保持不变；创建时默认 `true`）。
+- `events`：必填（见上）。
+- `config`：给出的键覆盖原值；**省略、空串或以 `****` 开头的值表示保持不变**（前端把脱敏占位原样回传也不会覆盖真实值）。
+  创建时同样忽略 `****` 值，因此必填字段必须提供真实值。
+- `clear_fields`：修改时把列出的字段置空（如清除加签密钥）；优先于同次请求的 `config`。
+- 返回 `PushChannel`。
+
 ## 接口
 
 | 方法 | 路径 | 请求 | 响应 `data` |
@@ -229,6 +282,11 @@ Rattle 进程在 `127.0.0.1:8090` 提供 JSON API；nginx 把 `/api/` 反代到�
 | GET | `/api/runs/{id}` | — | `Run` |
 | GET | `/api/settings` | — | `Settings` |
 | PUT | `/api/settings` | `Settings`（可写字段） | `Settings` |
+| GET | `/api/push` | — | `{"kinds": PushKind[], "channels": PushChannel[]}` |
+| POST | `/api/push` | `PushChannelInput` | `PushChannel` |
+| PUT | `/api/push/{id}` | `PushChannelInput` | `PushChannel` |
+| DELETE | `/api/push/{id}` | — | `{"deleted": true}` |
+| POST | `/api/push/{id}/test` | — | `PushTestResult` |
 | GET | `/api/export?redact=1` | — | 完整配置 JSON（`redact=1` 时凭据脱敏） |
 | POST | `/api/import` | 配置 JSON | `{"imported": true}` |
 
@@ -259,6 +317,14 @@ Rattle 进程在 `127.0.0.1:8090` 提供 JSON API；nginx 把 `/api/` 反代到�
 
 - `ok=false` 表示网络/代理错误；`logged_in=false` 表示 Cookie 失效（此时账号 `needs_relogin` 置为 true）。
 
+### PushTestResult（测试推送：立即发送一条测试消息）
+
+```json
+{ "ok": true, "message": "测试消息已发送，请到群内查看" }
+```
+
+- 发送失败不是 API 错误：HTTP 200、`ok=false`，`message` 为可直接展示的原因（网络/代理错误、钉钉返回的 errcode 等）。
+
 ### 错误码
 
 | code | 场景 |
@@ -269,7 +335,7 @@ Rattle 进程在 `127.0.0.1:8090` 提供 JSON API；nginx 把 `/api/` 反代到�
 | `forbidden_public` | 已开启「禁止公网访问」且客户端来自公网 |
 | `invalid_credentials` | 登录用户名或密码错误 |
 | `too_many_attempts` | 登录失败次数过多，暂时锁定 |
-| `not_found` | 账号/运行记录不存在 |
+| `not_found` | 账号/运行记录/推送渠道不存在 |
 | `conflict` | 账号正在运行中，拒绝再次触发；或管理员账号已初始化却再次调用 setup |
 | `internal` | 其他错误 |
 
@@ -286,8 +352,9 @@ Rattle 进程在 `127.0.0.1:8090` 提供 JSON API；nginx 把 `/api/` 反代到�
 5. **AccountInput**：`name`、`enabled` 可省略（保持不变）；`cookie`/`sk` 空串或省略表示保持不变；`clear_sk: true` 优先于同次请求里的 `sk`。
 6. **更新 Cookie 后** `needs_relogin` 立即清除；`POST .../test` 与运行结果会再次判定并写回。
 7. **运行中的账号**：`POST .../run` 与 `DELETE` 均返回 409。删除账号后其历史 `Run` 保留（含 `account_name` 快照）。
-8. **导出/导入**：结构即 `config.json`（`version`、`accounts[]`、`rules.default`、`settings`）。导入整体替换配置；导入文件中形如 `****xxxx` 的脱敏 `cookie`/`sk` **不会覆盖**同 id 账号已有的真实值。`settings` 中包含 `auth_username`、`auth_password_hash`、`deny_public`；`redact=1` 时 `auth_password_hash` 为空串。导入时若 `auth_password_hash` 缺失或为空串，保留当前密码哈希；旧配置缺少认证字段时也保留当前认证设置。导入新凭据会清空全部登录会话。配置文件当前版本为 2。
+8. **导出/导入**：结构即 `config.json`（`version`、`accounts[]`、`rules.default`、`settings`、`push.channels[]`）。导入整体替换配置；导入文件中形如 `****xxxx` 的脱敏 `cookie`/`sk` **不会覆盖**同 id 账号已有的真实值。`settings` 中包含 `auth_username`、`auth_password_hash`、`deny_public`；`redact=1` 时 `auth_password_hash` 为空串。导入时若 `auth_password_hash` 缺失或为空串，保留当前密码哈希；旧配置缺少认证字段时也保留当前认证设置。导入新凭据会清空全部登录会话。配置文件当前版本为 3（旧版本文件读入时自动升级）。
 9. **Settings**：`log_keep` 10..100000；`app_version`、`app_version_rev`、`proxy_host`（或 `egress_base`）非空；`username` 非空；`has_password`、`client_lan`、`listen`、`server_time`、`config_version`、`version` 只读。
 10. **规则**：`weekly` 且 `weekdays` 全为 false 为非法；`daily` 忽略 `weekdays`。`Account.today.date` 与 `next_run_at` 均按**该账号生效的规则时区**计算。
 11. **其他状态码**：未知路径或方法 → 404；请求体 > 1 MiB → 413；不支持 `Transfer-Encoding` → 501。
 12. **`Status.next_run_at`**：没有启用的账号时为 `null`（省略）。
+13. **推送渠道的导出/导入**：`redact=1` 时 `push.channels[].config` 的全部值替换为 `****` + 末 4 位；导入时按渠道 `id` 与字段名取回当前实例的真实值。导入文件没有 `push` 节（旧版导出）时保留当前推送渠道。若导入文件中的脱敏值在当前实例找不到对应渠道（或该字段原值为空），整个导入返回 400，提示改用未脱敏的导出文件。推送失败（网络错误、钉钉返回非 0 errcode）只写入进程日志，不影响签到记录与运行结果。

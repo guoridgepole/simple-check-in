@@ -1,4 +1,4 @@
-//! 管理 API（契约见 docs/api.md）：路由、信封、脱敏、账号/规则/记录/设置的处理。
+//! 管理 API（契约见 docs/api.md）：路由、信封、脱敏、账号/规则/记录/设置/推送的处理。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -7,6 +7,7 @@ use crate::auth;
 use crate::config::{Account, Config};
 use crate::http::server::{HttpRequest, HttpResponse};
 use crate::json::{self, Json};
+use crate::push::{self, PushChannel};
 use crate::schedule;
 use crate::sites;
 use crate::smzdm::api;
@@ -455,6 +456,11 @@ impl AppState {
                 let body = self.parse_body(req)?;
                 self.put_settings(req, &body)
             }
+            ("GET", ["api", "push"]) => self.list_push(),
+            ("POST", ["api", "push"]) => self.create_push(&self.parse_body(req)?),
+            ("PUT", ["api", "push", id]) => self.update_push(id, &self.parse_body(req)?),
+            ("DELETE", ["api", "push", id]) => self.delete_push(id),
+            ("POST", ["api", "push", id, "test"]) => self.test_push(id),
             ("GET", ["api", "export"]) => self.export(req),
             ("POST", ["api", "import"]) => {
                 let body = self.parse_body(req)?;
@@ -856,6 +862,145 @@ impl AppState {
         self.get_settings(req)
     }
 
+    // ---------- 推送渠道 ----------
+
+    /// 支持的推送方式（含字段声明）与已配置的渠道（凭据脱敏）。
+    #[unconfined]
+    fn list_push(&self) -> Result<Json, ApiError> {
+        let config = self.config();
+        let mut kinds = Vec::new();
+        let mut i = 0usize;
+        while i < push::KINDS.len() {
+            let (kind, label) = push::KINDS[i];
+            let mut o = Json::obj();
+            o.set("kind", Json::Str(kind.to_string()));
+            o.set("label", Json::Str(label.to_string()));
+            o.set("fields", push::fields_json(kind));
+            kinds.push(o);
+            i += 1;
+        }
+        let mut channels = Vec::new();
+        for ch in &config.push.channels {
+            channels.push(push::channel_view(ch));
+        }
+        let mut data = Json::obj();
+        data.set("kinds", Json::Arr(kinds));
+        data.set("channels", Json::Arr(channels));
+        Ok(data)
+    }
+
+    /// 单个渠道的 API 视图。
+    #[unconfined]
+    fn push_view(&self, id: &str) -> Result<Json, ApiError> {
+        let config = self.config();
+        let index = config.push_index(id).ok_or_else(|| ApiError::not_found("推送渠道不存在".to_string()))?;
+        match config.push.channels.get(index) {
+            Some(ch) => Ok(push::channel_view(ch)),
+            None => Err(ApiError::not_found("推送渠道不存在".to_string())),
+        }
+    }
+
+    #[unconfined]
+    fn create_push(&self, body: &Json) -> Result<Json, ApiError> {
+        let input = PushChannelInput::from_json(body)?;
+        let kind = match input.kind.clone() {
+            Some(k) => k,
+            None => return Err(ApiError::bad("请选择推送方式".to_string())),
+        };
+        if kind.is_empty() {
+            return Err(ApiError::bad("请选择推送方式".to_string()));
+        }
+        if !push::supported(&kind) {
+            return Err(ApiError::bad(format!("暂不支持的推送方式：{}", kind)));
+        }
+        let mut channel = PushChannel {
+            id: Config::new_push_id(rand::random_u32()),
+            kind,
+            name: String::new(),
+            enabled: true,
+            events: Vec::new(),
+            config: Vec::new(),
+        };
+        input.apply_config(&mut channel);
+        channel.name = input.name;
+        channel.enabled = input.enabled.unwrap_or(true);
+        channel.events = input.events;
+        push::validate_channel(&channel).map_err(ApiError::bad)?;
+        let mut config = self.config();
+        if config.push_index(&channel.id).is_some() {
+            return Err(ApiError::conflict("推送渠道 id 冲突，请重试".to_string()));
+        }
+        let id = channel.id.clone();
+        config.push.channels.push(channel);
+        self.replace_config(config)?;
+        self.push_view(&id)
+    }
+
+    #[unconfined]
+    fn update_push(&self, id: &str, body: &Json) -> Result<Json, ApiError> {
+        let input = PushChannelInput::from_json(body)?;
+        let mut config = self.config();
+        let index = config.push_index(id).ok_or_else(|| ApiError::not_found("推送渠道不存在".to_string()))?;
+        let mut channel = match config.push.channels.get(index) {
+            Some(c) => c.clone(),
+            None => return Err(ApiError::not_found("推送渠道不存在".to_string())),
+        };
+        if let Some(k) = &input.kind {
+            if *k != channel.kind {
+                return Err(ApiError::bad("推送方式创建后不可更改".to_string()));
+            }
+        }
+        input.apply_config(&mut channel);
+        channel.name = input.name;
+        if let Some(e) = input.enabled {
+            channel.enabled = e;
+        }
+        channel.events = input.events;
+        push::validate_channel(&channel).map_err(ApiError::bad)?;
+        match config.push.channels.get_mut(index) {
+            Some(slot) => *slot = channel,
+            None => return Err(ApiError::not_found("推送渠道不存在".to_string())),
+        }
+        self.replace_config(config)?;
+        self.push_view(id)
+    }
+
+    #[unconfined]
+    fn delete_push(&self, id: &str) -> Result<Json, ApiError> {
+        let mut config = self.config();
+        let index = config.push_index(id).ok_or_else(|| ApiError::not_found("推送渠道不存在".to_string()))?;
+        config.push.channels.remove(index);
+        self.replace_config(config)?;
+        let mut data = Json::obj();
+        data.set("deleted", Json::Bool(true));
+        Ok(data)
+    }
+
+    /// 测试推送：立即向该渠道发送一条测试消息。发送失败不是 API 错误，而是 `ok=false` + 原因。
+    #[unconfined]
+    fn test_push(&self, id: &str) -> Result<Json, ApiError> {
+        let config = self.config();
+        let index = config.push_index(id).ok_or_else(|| ApiError::not_found("推送渠道不存在".to_string()))?;
+        let channel = match config.push.channels.get(index) {
+            Some(c) => c,
+            None => return Err(ApiError::not_found("推送渠道不存在".to_string())),
+        };
+        let now = self.now();
+        let content = push::test_message(&channel.name, now);
+        let mut data = Json::obj();
+        match push::send(channel, &config.settings.proxy_host, now, &content) {
+            Ok(()) => {
+                data.set("ok", Json::Bool(true));
+                data.set("message", Json::Str("测试消息已发送，请到群内查看".to_string()));
+            }
+            Err(e) => {
+                data.set("ok", Json::Bool(false));
+                data.set("message", Json::Str(format!("推送失败：{}", e)));
+            }
+        }
+        Ok(data)
+    }
+
     #[unconfined]
     fn export(&self, req: &HttpRequest) -> Result<Json, ApiError> {
         let config = self.config();
@@ -891,6 +1036,20 @@ impl AppState {
                             while f < fields.len() {
                                 if fields[f].0 == "auth_password_hash" {
                                     fields[f].1 = Json::Str(String::new());
+                                }
+                                f += 1;
+                            }
+                        }
+                    }
+                    // 脱敏导出隐藏全部推送渠道配置值（Webhook、密钥等）：导入时按渠道 id 与字段名取回原值。
+                    if entries[i].0 == "push" {
+                        if let Json::Obj(fields) = &mut entries[i].1 {
+                            let mut f = 0usize;
+                            while f < fields.len() {
+                                if fields[f].0 == "channels" {
+                                    if let Json::Arr(channels) = &mut fields[f].1 {
+                                        redact_push_channels(channels);
+                                    }
                                 }
                                 f += 1;
                             }
@@ -951,6 +1110,30 @@ impl AppState {
                         }
                     }
                 }
+            }
+            i += 1;
+        }
+        // 推送渠道：导入文件没有 push 节（旧版导出）时保留当前渠道；有则整体替换，
+        // 其中脱敏的配置值（`****xxxx`）按渠道 id 与字段名取回当前真实值。
+        if config_json.get("push").and_then(|p| p.get("channels")).is_none() {
+            config.push = current.push.clone();
+        } else {
+            let restored = push::restore_masked_config(config.push.channels.clone(), &current.push.channels);
+            config.push.channels = restored;
+        }
+        let mut i = 0usize;
+        while i < config.push.channels.len() {
+            let ch = &config.push.channels[i];
+            let mut k = 0usize;
+            while k < ch.config.len() {
+                if push::is_masked(&ch.config[k].1) {
+                    let label = push::field_label(&ch.kind, &ch.config[k].0);
+                    return Err(ApiError::bad(format!(
+                        "推送渠道「{}」的{}只有脱敏值，当前没有可恢复的原值；请在已配置该渠道的实例上导入，或改用未脱敏的导出文件",
+                        ch.name, label
+                    )));
+                }
+                k += 1;
             }
             i += 1;
         }
@@ -1036,6 +1219,31 @@ fn mask_cookie(cookie: &str) -> String {
     }
 }
 
+/// 脱敏导出：把 `push.channels[]` 中每个渠道的全部配置值替换为 `****` + 末 4 位（空值保持为空）。
+#[unconfined]
+fn redact_push_channels(channels: &mut Vec<Json>) {
+    let mut c = 0usize;
+    while c < channels.len() {
+        if let Json::Obj(fields) = &mut channels[c] {
+            let mut f = 0usize;
+            while f < fields.len() {
+                if fields[f].0 == "config" {
+                    if let Json::Obj(entries) = &mut fields[f].1 {
+                        let mut e = 0usize;
+                        while e < entries.len() {
+                            let plain = entries[e].1.as_str().unwrap_or("");
+                            entries[e].1 = Json::Str(push::mask_secret(plain));
+                            e += 1;
+                        }
+                    }
+                }
+                f += 1;
+            }
+        }
+        c += 1;
+    }
+}
+
 #[unconfined]
 fn today_json(latest: Option<&RunRecord>, tz: i32) -> Json {
     let mut o = Json::obj();
@@ -1090,5 +1298,88 @@ impl AccountInput {
             clear_sk: v.get("clear_sk").and_then(|x| x.as_bool()).unwrap_or(false),
             kind,
         })
+    }
+}
+
+/// 推送渠道写入载荷（POST/PUT /api/push）。
+#[derive(Drop)]
+struct PushChannelInput {
+    name: String,
+    /// 仅创建时生效；修改时传入不同的值返回 400。
+    kind: Option<String>,
+    enabled: Option<bool>,
+    events: Vec<String>,
+    /// 渠道配置字段值；空串或脱敏占位值（`****xxxx`）表示保持不变。
+    config: Vec<(String, String)>,
+    /// 修改时清除已保存的字段（置空）。
+    clear_fields: Vec<String>,
+}
+
+impl PushChannelInput {
+    #[unconfined]
+    fn from_json(v: &Json) -> Result<PushChannelInput, ApiError> {
+        let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        if name.is_empty() {
+            return Err(ApiError::bad("请填写推送渠道名称".to_string()));
+        }
+        let kind = match v.get("kind").and_then(|x| x.as_str()) {
+            Some(s) => Some(s.trim().to_string()),
+            None => None,
+        };
+        let enabled = match v.get("enabled") {
+            None => None,
+            Some(Json::Bool(b)) => Some(*b),
+            Some(_) => return Err(ApiError::bad("enabled 必须为布尔值".to_string())),
+        };
+        let mut events: Vec<String> = Vec::new();
+        match v.get("events").and_then(|x| x.as_arr()) {
+            Some(list) => {
+                for item in list {
+                    match item.as_str() {
+                        Some(s) => events.push(s.to_string()),
+                        None => return Err(ApiError::bad("推送事件必须为字符串数组".to_string())),
+                    }
+                }
+            }
+            None => return Err(ApiError::bad("请选择推送事件".to_string())),
+        }
+        push::validate_events(&events).map_err(ApiError::bad)?;
+        let mut config: Vec<(String, String)> = Vec::new();
+        match v.get("config") {
+            None => {}
+            Some(Json::Obj(entries)) => {
+                for (k, val) in entries {
+                    match val.as_str() {
+                        Some(s) => config.push((k.clone(), s.trim().to_string())),
+                        None => return Err(ApiError::bad(format!("推送配置项 {} 必须为字符串", k))),
+                    }
+                }
+            }
+            Some(_) => return Err(ApiError::bad("config 必须为对象".to_string())),
+        }
+        let mut clear_fields: Vec<String> = Vec::new();
+        if let Some(list) = v.get("clear_fields").and_then(|x| x.as_arr()) {
+            for item in list {
+                match item.as_str() {
+                    Some(s) => clear_fields.push(s.to_string()),
+                    None => return Err(ApiError::bad("clear_fields 必须为字符串数组".to_string())),
+                }
+            }
+        }
+        Ok(PushChannelInput { name, kind, enabled, events, config, clear_fields })
+    }
+
+    /// 把写入载荷应用到渠道：先清除 clear_fields，再覆盖给出的新值。
+    #[unconfined]
+    fn apply_config(&self, channel: &mut PushChannel) {
+        for key in &self.clear_fields {
+            channel.config_set(key, "");
+        }
+        for (key, value) in &self.config {
+            if value.is_empty() || push::is_masked(value) {
+                continue;
+            }
+            channel.config_set(key, value);
+        }
     }
 }

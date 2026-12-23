@@ -1,12 +1,15 @@
-//! 配置模型（config.json）：账号、默认规则、设置；校验、序列化、原子读写。
+//! 配置模型（config.json）：账号、默认规则、设置、推送渠道；校验、序列化、原子读写。
 
 use crate::json::{self, Json};
+use crate::push::{self, PushChannel};
 use crate::schedule::{self, Mode, Rule};
 use crate::sites;
 use crate::time;
 use crate::auth;
 
-pub const CONFIG_VERSION: i64 = 2;
+/// 1：初始；2：登录认证字段；3：新增 `push.channels[]`（推送渠道）。
+/// 旧版本文件读入时自动升级；高于本常量的文件由更新的程序写入，拒绝加载以免保存时丢失字段。
+pub const CONFIG_VERSION: i64 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Drop)]
 pub struct Account {
@@ -65,12 +68,19 @@ impl Settings {
     }
 }
 
+/// 推送配置：渠道列表。预留扩展位（如全局开关、静默时段）时在此结构体增加字段。
+#[derive(Debug, Clone, PartialEq, Eq, Drop)]
+pub struct PushConfig {
+    pub channels: Vec<PushChannel>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Drop)]
 pub struct Config {
     pub version: i64,
     pub accounts: Vec<Account>,
     pub default_rule: Rule,
     pub settings: Settings,
+    pub push: PushConfig,
 }
 
 impl Config {
@@ -81,6 +91,7 @@ impl Config {
             accounts: Vec::new(),
             default_rule: Rule::daily_default(),
             settings: Settings::default_settings(),
+            push: PushConfig { channels: Vec::new() },
         }
     }
 
@@ -91,11 +102,30 @@ impl Config {
         format!("acc_{}", crate::crypto::hex::encode_lower(&bytes))
     }
 
+    /// 新推送渠道 id：`push_` + 8 位十六进制。
+    #[unconfined]
+    pub fn new_push_id(seed: u32) -> String {
+        let bytes = seed.to_be_bytes();
+        format!("push_{}", crate::crypto::hex::encode_lower(&bytes))
+    }
+
     #[unconfined]
     pub fn account_index(&self, id: &str) -> Option<usize> {
         let mut i = 0usize;
         while i < self.accounts.len() {
             if self.accounts[i].id == id {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[unconfined]
+    pub fn push_index(&self, id: &str) -> Option<usize> {
+        let mut i = 0usize;
+        while i < self.push.channels.len() {
+            if self.push.channels[i].id == id {
                 return Some(i);
             }
             i += 1;
@@ -157,6 +187,17 @@ impl Config {
                 return Err("登录密码哈希格式不合法".to_string());
             }
         }
+        let mut push_ids: Vec<&str> = Vec::new();
+        let mut i = 0usize;
+        while i < self.push.channels.len() {
+            let ch = &self.push.channels[i];
+            push::validate_channel(ch).map_err(|e| format!("第 {} 个推送渠道：{}", i + 1, e))?;
+            if push_ids.contains(&ch.id.as_str()) {
+                return Err(format!("推送渠道 id 重复：{}", ch.id));
+            }
+            push_ids.push(&ch.id);
+            i += 1;
+        }
         Ok(())
     }
 
@@ -194,6 +235,13 @@ impl Config {
         s.set("auth_password_hash", Json::Str(self.settings.auth_password_hash.clone()));
         s.set("deny_public", Json::Bool(self.settings.deny_public));
         root.set("settings", s);
+        let mut push = Json::obj();
+        let mut channels = Vec::new();
+        for ch in &self.push.channels {
+            channels.push(push::to_json(ch));
+        }
+        push.set("channels", Json::Arr(channels));
+        root.set("push", push);
         root
     }
 
@@ -262,6 +310,20 @@ impl Config {
                 config.accounts[i].id = Config::new_account_id(low32.wrapping_mul(2_654_435_761));
             }
             i += 1;
+        }
+        // 推送渠道（旧配置没有 push 节 → 空列表）。
+        if let Some(list) = v.get("push").and_then(|p| p.get("channels")).and_then(|x| x.as_arr()) {
+            let mut i = 0usize;
+            while i < list.len() {
+                let mut ch = push::channel_from_json(&list[i])?;
+                if ch.id.is_empty() {
+                    let ib = i.to_le_bytes();
+                    let low32 = u32::from_le_bytes([ib[0], ib[1], ib[2], ib[3]]);
+                    ch.id = Config::new_push_id(low32.wrapping_mul(2_654_435_761).wrapping_add(1));
+                }
+                config.push.channels.push(ch);
+                i += 1;
+            }
         }
         Ok(config)
     }

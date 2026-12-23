@@ -9,7 +9,9 @@
  *   2 个账号、十余条运行记录，覆盖 success / partial / failed / needs_relogin / running；
  * - 静态托管 ../dist（`pnpm build` 的产物），即管理界面 SPA；
  * - "立即签到"会模拟真实执行：运行记录先为 running，数秒后结束并更新账号今日状态；
- *   "测试连接"对 Cookie 已失效的账号返回 logged_in=false 并置 needs_relogin。
+ *   "测试连接"对 Cookie 已失效的账号返回 logged_in=false 并置 needs_relogin；
+ * - 推送（/api/push）：渠道增删改查与字段声明，"测试"只模拟一次钉钉往返，不真正发送；
+ *   导出/导入包含 push.channels，脱敏导出隐藏全部渠道配置值。
  *
  * 启动：pnpm mock  或  node mock/server.mjs
  * 环境变量：PORT（默认 8090）、HOST（默认 127.0.0.1，与契约一致）
@@ -375,6 +377,126 @@ function parseAuthCredentials(body) {
 }
 
 // ---------------------------------------------------------------------------
+// 推送渠道（与后端 src/push.rt 同一语义）：字段由 kinds 声明，前端动态渲染
+// ---------------------------------------------------------------------------
+
+const PUSH_EVENTS = ['success', 'partial', 'failed', 'needs_relogin'];
+
+const PUSH_KINDS = [
+  {
+    kind: 'dingtalk',
+    label: '钉钉机器人',
+    fields: [
+      {
+        key: 'webhook',
+        label: 'Webhook 地址',
+        required: true,
+        secret: true,
+        placeholder: 'https://oapi.dingtalk.com/robot/send?access_token=...',
+        hint: '钉钉群 → 群设置 → 机器人 → 自定义机器人，复制 Webhook 地址',
+      },
+      {
+        key: 'secret',
+        label: '加签密钥',
+        required: false,
+        secret: true,
+        placeholder: 'SEC...',
+        hint: '机器人安全设置中的「加签」密钥；使用关键词或 IP 白名单时可留空',
+      },
+    ],
+  },
+];
+const DINGTALK_WEBHOOK_PREFIX = 'https://oapi.dingtalk.com/robot/send?';
+const isMaskedValue = (v) => typeof v === 'string' && v.startsWith('****');
+
+function validatePushEvents(events) {
+  if (!Array.isArray(events) || events.length === 0) throw new BadRequest('至少选择一个推送事件');
+  const seen = new Set();
+  for (const e of events) {
+    if (!isStr(e)) throw new BadRequest('推送事件必须为字符串数组');
+    if (!PUSH_EVENTS.includes(e)) throw new BadRequest(`未知的推送事件：${e}`);
+    if (seen.has(e)) throw new BadRequest(`推送事件重复：${e}`);
+    seen.add(e);
+  }
+  return [...events];
+}
+
+function validatePushChannelFields(kind, config) {
+  const spec = PUSH_KINDS.find((k) => k.kind === kind);
+  if (!spec) throw new BadRequest(`暂不支持的推送方式：${kind}`);
+  const allowed = new Set(spec.fields.map((f) => f.key));
+  for (const key of Object.keys(config)) {
+    if (!allowed.has(key)) throw new BadRequest(`未知的配置项：${key}`);
+  }
+  for (const f of spec.fields) {
+    if (f.required && !config[f.key]) throw new BadRequest(`请填写${f.label}`);
+  }
+  if (kind === 'dingtalk') {
+    const webhook = config.webhook ?? '';
+    if (webhook && !webhook.startsWith(DINGTALK_WEBHOOK_PREFIX)) {
+      throw new BadRequest(`Webhook 必须以 ${DINGTALK_WEBHOOK_PREFIX} 开头`);
+    }
+    if (webhook && /[\s\u0000-\u001f\u007f]/.test(webhook)) throw new BadRequest('Webhook 地址不能包含空白或控制字符');
+    if (webhook && !/[?&]access_token=[^&]+/.test(webhook)) throw new BadRequest('Webhook 缺少 access_token 参数');
+    const secret = config.secret ?? '';
+    if (secret && /[\s\u0000-\u001f\u007f]/.test(secret)) throw new BadRequest('加签密钥不能包含空白或控制字符');
+  }
+}
+
+function parsePushInput(body, { create }) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new BadRequest('请求体必须是 JSON 对象');
+  const name = isStr(body.name) ? body.name.trim() : '';
+  if (!name) throw new BadRequest('请填写推送渠道名称');
+  if ([...name].length > 64) throw new BadRequest('推送渠道名称最多 64 个字符');
+  if (body.kind !== undefined && !isStr(body.kind)) throw new BadRequest('kind 必须为字符串');
+  const kind = isStr(body.kind) ? body.kind.trim() : '';
+  if (create && !PUSH_KINDS.some((k) => k.kind === kind)) {
+    throw new BadRequest(kind ? `暂不支持的推送方式：${kind}` : '请选择推送方式');
+  }
+  if (body.enabled !== undefined && typeof body.enabled !== 'boolean') throw new BadRequest('enabled 必须为布尔值');
+  const enabled = body.enabled === undefined ? true : body.enabled;
+  const events = validatePushEvents(body.events);
+  const config = {};
+  if (body.config !== undefined) {
+    if (!body.config || typeof body.config !== 'object' || Array.isArray(body.config)) throw new BadRequest('config 必须为对象');
+    for (const [key, value] of Object.entries(body.config)) {
+      if (!isStr(value)) throw new BadRequest(`推送配置项 ${key} 必须为字符串`);
+      if (!value.trim() || isMaskedValue(value)) continue; // 空或脱敏占位：保持不变
+      config[key] = value.trim();
+    }
+  }
+  const clearFields = [];
+  if (body.clear_fields !== undefined) {
+    if (!Array.isArray(body.clear_fields) || !body.clear_fields.every(isStr)) throw new BadRequest('clear_fields 必须为字符串数组');
+    clearFields.push(...body.clear_fields);
+  }
+  return { name, kind, enabled, events, config, clearFields };
+}
+
+function publicPushChannel(channel) {
+  const spec = PUSH_KINDS.find((k) => k.kind === channel.kind);
+  const config = {};
+  for (const [key, value] of Object.entries(channel.config)) {
+    const field = spec?.fields.find((f) => f.key === key);
+    config[key] = field && !field.secret ? value : mask(value);
+  }
+  return {
+    id: channel.id,
+    kind: channel.kind,
+    kind_label: spec?.label ?? channel.kind,
+    name: channel.name,
+    enabled: channel.enabled,
+    events: channel.events,
+    config,
+  };
+}
+
+function newPushChannelId(state) {
+  state.seq += 1;
+  return `push_${(state.seq * 2654435761).toString(16).slice(0, 8).padStart(8, '0')}`;
+}
+
+// ---------------------------------------------------------------------------
 // 内存数据
 // ---------------------------------------------------------------------------
 
@@ -602,6 +724,22 @@ function createInitialState() {
     loginFailures: new Map(),
     accounts: [],
     runs: [],
+    push: {
+      // 演示：一个只推送失败/需重登录的钉钉群机器人
+      channels: [
+        {
+          id: 'push_7f3a9c21',
+          kind: 'dingtalk',
+          name: '运维群',
+          enabled: true,
+          events: ['failed', 'needs_relogin'],
+          config: {
+            webhook: 'https://oapi.dingtalk.com/robot/send?access_token=MOCK_DINGTALK_TOKEN_9f2a',
+            secret: 'SECMOCK0123456789abcdef',
+          },
+        },
+      ],
+    },
   };
 
   const mkAccount = (a) => ({
@@ -749,7 +887,7 @@ function settingsView(state, req) {
 
 function exportConfig(state, redact) {
   return {
-    version: 2,
+    version: 3,
     accounts: state.accounts.map((a) => ({
       id: a.id,
       name: a.name,
@@ -764,6 +902,16 @@ function exportConfig(state, redact) {
       auth_username: state.auth.username,
       auth_password_hash: redact ? '' : state.auth.passwordHash,
       deny_public: state.auth.denyPublic,
+    },
+    push: {
+      channels: state.push.channels.map((c) => ({
+        id: c.id,
+        kind: c.kind,
+        name: c.name,
+        enabled: c.enabled,
+        events: c.events,
+        config: Object.fromEntries(Object.entries(c.config).map(([k, v]) => [k, redact ? mask(v) : v])),
+      })),
     },
   };
 }
@@ -1032,6 +1180,67 @@ async function handleApi(ctx, req, res, url) {
     throw new NotFound('接口不存在或请求方法不支持');
   }
 
+  if (p === '/api/push') {
+    if (method === 'GET') {
+      return ok(res, {
+        kinds: PUSH_KINDS.map((k) => ({ kind: k.kind, label: k.label, fields: k.fields.map((f) => ({ ...f })) })),
+        channels: state.push.channels.map(publicPushChannel),
+      });
+    }
+    if (method === 'POST') {
+      const input = parsePushInput(await readJson(req), { create: true });
+      const channel = {
+        id: newPushChannelId(state),
+        kind: input.kind,
+        name: input.name,
+        enabled: input.enabled,
+        events: input.events,
+        config: input.config,
+      };
+      validatePushChannelFields(channel.kind, channel.config);
+      state.push.channels.push(channel);
+      bumpVersion(state);
+      return ok(res, publicPushChannel(channel));
+    }
+    throw new NotFound('接口不存在或请求方法不支持');
+  }
+
+  if ((m = /^\/api\/push\/([A-Za-z0-9_-]+)(?:\/(test))?$/.exec(p))) {
+    const channel = state.push.channels.find((c) => c.id === m[1]);
+    if (!channel) throw new NotFound('推送渠道不存在');
+    if (m[2] === 'test') {
+      if (method !== 'POST') throw new NotFound('接口不存在或请求方法不支持');
+      await sleep(600); // 模拟一次到钉钉的往返
+      const delivered = !String(channel.config.webhook).toLowerCase().includes('invalid');
+      return ok(
+        res,
+        delivered
+          ? { ok: true, message: '测试消息已发送，请到群内查看（mock：未真正发送）' }
+          : { ok: false, message: '推送失败：钉钉返回错误（errcode 310000）：keywords not in content（mock）' },
+      );
+    }
+    if (method === 'PUT') {
+      const input = parsePushInput(await readJson(req), { create: false });
+      if (input.kind && input.kind !== channel.kind) throw new BadRequest('推送方式创建后不可更改');
+      const config = { ...channel.config };
+      for (const key of input.clearFields) config[key] = '';
+      Object.assign(config, input.config);
+      validatePushChannelFields(channel.kind, config);
+      channel.name = input.name;
+      channel.enabled = input.enabled;
+      channel.events = input.events;
+      channel.config = config;
+      bumpVersion(state);
+      return ok(res, publicPushChannel(channel));
+    }
+    if (method === 'DELETE') {
+      state.push.channels = state.push.channels.filter((c) => c !== channel);
+      bumpVersion(state);
+      return ok(res, { deleted: true });
+    }
+    throw new NotFound('接口不存在或请求方法不支持');
+  }
+
   if (method === 'GET' && p === '/api/export') {
     const redact = url.searchParams.get('redact') === '1';
     return ok(res, exportConfig(state, redact));
@@ -1106,6 +1315,38 @@ async function handleApi(ctx, req, res, url) {
     state.auth.initialized = Boolean(state.auth.username && state.auth.passwordHash);
     if (authChanged) state.sessions.clear();
     state.runs = [];
+    // 推送渠道：文件没有 push.channels 时保留现有渠道；有则整体替换，
+    // 其中脱敏值（****xxxx）按渠道 id + 字段名取回当前真实值。
+    if (body.push && Array.isArray(body.push.channels)) {
+      const current = new Map(state.push.channels.map((c) => [c.id, c]));
+      state.push.channels = body.push.channels.map((raw, i) => {
+        if (!raw || typeof raw !== 'object') throw new BadRequest(`push.channels[${i}] 必须是对象`);
+        const kind = isStr(raw.kind) ? raw.kind : '';
+        if (!PUSH_KINDS.some((k) => k.kind === kind)) throw new BadRequest(`暂不支持的推送方式：${kind}`);
+        const name = isStr(raw.name) ? raw.name : '';
+        if (!name.trim()) throw new BadRequest(`push.channels[${i}] 缺少 name`);
+        const config = raw.config === undefined ? {} : raw.config;
+        if (!config || typeof config !== 'object' || Array.isArray(config)) throw new BadRequest(`push.channels[${i}].config 必须为对象`);
+        const channel = {
+          id: isStr(raw.id) && raw.id ? raw.id : newPushChannelId(state),
+          kind,
+          name: name.trim(),
+          enabled: raw.enabled === undefined ? true : raw.enabled === true,
+          events: raw.events === undefined ? [...PUSH_EVENTS] : validatePushEvents(raw.events),
+          config: {},
+        };
+        const prev = current.get(channel.id);
+        for (const [key, value] of Object.entries(config)) {
+          if (!isStr(value)) throw new BadRequest(`推送配置项 ${key} 必须为字符串`);
+          channel.config[key] = isMaskedValue(value) && prev ? prev.config[key] ?? '' : value;
+        }
+        if (Object.values(channel.config).some(isMaskedValue)) {
+          throw new BadRequest('推送渠道配置只有脱敏值，当前没有可恢复的原值；请在已配置该渠道的实例上导入，或改用未脱敏的导出文件');
+        }
+        validatePushChannelFields(channel.kind, channel.config);
+        return channel;
+      });
+    }
     bumpVersion(state);
     return ok(res, { imported: true });
   }
