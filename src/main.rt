@@ -5,6 +5,7 @@
 // 纯 Rattle（.rt）：发布必须通过 Bazel 的验证构建（证明 + O3）。
 
 mod api;
+mod auth;
 mod config;
 mod crypto;
 mod http;

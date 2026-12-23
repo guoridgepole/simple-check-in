@@ -2,6 +2,9 @@
 //!
 //! 向量来自 `src/vectors.rt`（与 tests/vectors/crypto.json 同源，Node/OpenSSL/CryptoJS 三方一致）。
 
+use std::net::IpAddr;
+
+use crate::auth;
 use crate::crypto::{base64, des, hex, md5, sha256};
 use crate::json::{self, Json};
 use crate::schedule;
@@ -207,4 +210,83 @@ fn real_checkin_response_shape() {
     .unwrap();
     assert_eq!(model::card_checkin_days(&card), Some(5));
     assert!(!model::continue_reward_shown(&card));
+}
+
+#[test]
+#[unconfined]
+fn password_hash_and_verify() {
+    let stored = auth::hash_password("correct horse battery staple");
+    assert!(stored.starts_with("pbkdf2_sha256$"));
+    assert!(auth::hash_is_wellformed(&stored));
+    assert!(auth::verify_password("correct horse battery staple", &stored));
+    assert!(!auth::verify_password("wrong password", &stored));
+    assert!(!auth::verify_password("x", "not-a-hash"));
+    assert!(!auth::hash_is_wellformed("pbkdf2_sha256$0$00$00"));
+    assert!(auth::constant_time_eq("abc", "abc"));
+    assert!(!auth::constant_time_eq("abc", "abd"));
+    assert!(!auth::constant_time_eq("abc", "abcd"));
+}
+
+#[test]
+#[unconfined]
+fn lan_ip_and_client_detection() {
+    let lan = [
+        "127.0.0.1",
+        "10.0.0.1",
+        "172.16.5.4",
+        "172.31.255.1",
+        "192.168.1.1",
+        "169.254.1.1",
+        "100.64.0.1",
+        "::1",
+        "fd12::1",
+        "fe80::1",
+        "::ffff:192.168.1.5",
+    ];
+    for text in lan.iter() {
+        assert!(auth::is_lan_ip(text.parse::<IpAddr>().unwrap()), "should be LAN: {}", text);
+    }
+    let public = ["8.8.8.8", "172.32.0.1", "100.128.0.1", "2001:4860:4860::8888"];
+    for text in public.iter() {
+        assert!(!auth::is_lan_ip(text.parse::<IpAddr>().unwrap()), "should be public: {}", text);
+    }
+
+    let mut req = crate::http::server::HttpRequest {
+        method: "GET".to_string(),
+        path: "/api/auth/state".to_string(),
+        query: Vec::new(),
+        headers: Vec::new(),
+        body: Vec::new(),
+        remote: "127.0.0.1".to_string(),
+    };
+    assert!(auth::is_lan_client(&req));
+    req.headers.push(("X-Real-IP".to_string(), "8.8.8.8".to_string()));
+    assert!(!auth::is_lan_client(&req));
+    req.headers = vec![("X-Real-IP".to_string(), "192.168.1.5".to_string())];
+    assert!(auth::is_lan_client(&req));
+    req.remote = "8.8.8.8".to_string();
+    assert!(!auth::is_lan_client(&req), "public peer must not be bypassed by X-Real-IP");
+}
+
+#[test]
+#[unconfined]
+fn login_throttle_and_sessions() {
+    let mut failures: Vec<auth::LoginFailure> = Vec::new();
+    let mut i = 0;
+    while i < auth::MAX_LOGIN_ATTEMPTS - 1 {
+        assert_eq!(auth::record_login_failure(&mut failures, "10.0.0.1", 1000), 0);
+        i += 1;
+    }
+    assert_eq!(auth::record_login_failure(&mut failures, "10.0.0.1", 1000), auth::LOGIN_LOCK_SECS);
+    assert!(auth::login_lock_remaining(&mut failures, "10.0.0.1", 1000) > 0);
+    assert_eq!(auth::login_lock_remaining(&mut failures, "10.0.0.1", 1000 + auth::LOGIN_LOCK_SECS), 0);
+    auth::clear_login_failures(&mut failures, "10.0.0.1");
+    assert_eq!(failures.len(), 0);
+
+    let mut sessions: Vec<auth::Session> = Vec::new();
+    let token = auth::create_session(&mut sessions, 1000);
+    assert!(auth::session_valid(&mut sessions, &token, 1001));
+    assert!(!auth::session_valid(&mut sessions, "other", 1001));
+    assert!(!auth::session_valid(&mut sessions, &token, 1000 + auth::SESSION_TTL_SECS));
+    assert_eq!(sessions.len(), 0);
 }

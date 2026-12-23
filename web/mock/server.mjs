@@ -16,6 +16,7 @@
  */
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,6 +25,141 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_DIST = path.resolve(__dirname, '..', 'dist');
 const DAY = 86400;
 const MAX_BODY = 1024 * 1024; // 契约：请求体 ≤ 1 MiB
+const SESSION_COOKIE = 'sci_session';
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const PBKDF2_ITERATIONS = 100000;
+const MAX_LOGIN_ATTEMPTS = 5;
+const LOGIN_LOCK_MS = 5 * 60 * 1000;
+const LOGIN_FAILURE_MEMORY_MS = 15 * 60 * 1000;
+
+// ---------------------------------------------------------------------------
+// 口令哈希、会话 Cookie、来源判断（与 Rattle 后端保持同一语义）
+// ---------------------------------------------------------------------------
+
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16);
+  const digest = crypto.pbkdf2Sync(password, salt, PBKDF2_ITERATIONS, 32, 'sha256');
+  return `pbkdf2_sha256$${PBKDF2_ITERATIONS}$${salt.toString('hex')}$${digest.toString('hex')}`;
+}
+
+function constantTimeEqual(a, b) {
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  if (ab.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ab, bb);
+}
+
+function verifyPassword(password, stored) {
+  const parts = String(stored).split('$');
+  if (parts.length !== 4 || parts[0] !== 'pbkdf2_sha256') return false;
+  const iterations = Number(parts[1]);
+  if (!Number.isInteger(iterations) || iterations < 1000 || iterations > 1000000) return false;
+  const salt = Buffer.from(parts[2], 'hex');
+  if (salt.length < 8) return false;
+  const digest = crypto.pbkdf2Sync(password, salt, iterations, 32, 'sha256');
+  return constantTimeEqual(digest.toString('hex'), parts[3]);
+}
+
+function normalizeIp(raw) {
+  let text = String(raw ?? '').trim().toLowerCase();
+  if (text.startsWith('[') && text.includes(']')) text = text.slice(1, text.indexOf(']'));
+  if (text.startsWith('::ffff:')) text = text.slice(7);
+  if (!text) return null;
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(text);
+  if (v4) {
+    const parts = v4.slice(1).map(Number);
+    if (parts.some((n) => n > 255)) return null;
+    return parts.join('.');
+  }
+  if (!text.includes(':')) return null;
+  return text;
+}
+
+function isLanIp(raw) {
+  const ip = normalizeIp(raw);
+  if (!ip) return false;
+  if (ip.includes(':')) {
+    if (ip === '::1') return true;
+    const first = parseInt(ip.split(':')[0] || '0', 16);
+    if (!Number.isFinite(first)) return false;
+    return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80;
+  }
+  const [a, b] = ip.split('.').map(Number);
+  return (
+    a === 127 ||
+    a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 169 && b === 254) ||
+    (a === 100 && b >= 64 && b <= 127)
+  );
+}
+
+function isLanClient(req) {
+  const peer = normalizeIp(req.socket.remoteAddress || '');
+  if (!peer || !isLanIp(peer)) return false;
+  const xri = req.headers['x-real-ip'];
+  if (xri !== undefined) {
+    const ip = normalizeIp(Array.isArray(xri) ? xri[0] : xri);
+    return ip !== null && isLanIp(ip);
+  }
+  return true;
+}
+
+function clientKey(req) {
+  const peer = normalizeIp(req.socket.remoteAddress || '');
+  if (!peer) return 'unknown';
+  if (peer === '127.0.0.1' || peer === '::1') {
+    const xri = normalizeIp(Array.isArray(req.headers['x-real-ip']) ? req.headers['x-real-ip'][0] : req.headers['x-real-ip']);
+    if (xri) return xri;
+  }
+  return peer;
+}
+
+function parseCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i < 0) continue;
+    const name = part.slice(0, i).trim();
+    if (!name) continue;
+    out[name] = part.slice(i + 1).trim();
+  }
+  return out;
+}
+
+function sessionToken(req) {
+  const token = parseCookies(req)[SESSION_COOKIE];
+  return typeof token === 'string' && token ? token : null;
+}
+
+function isSessionValid(state, req) {
+  const token = sessionToken(req);
+  if (!token) return false;
+  const expires = state.sessions.get(token);
+  if (expires === undefined) return false;
+  if (expires <= Date.now()) {
+    state.sessions.delete(token);
+    return false;
+  }
+  return true;
+}
+
+function sessionCookie(token) {
+  const maxAge = Math.floor(SESSION_TTL_MS / 1000);
+  return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`;
+}
+
+function clearSessionCookie() {
+  return `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+}
+
+function pruneSessions(state) {
+  const now = Date.now();
+  for (const [token, expires] of state.sessions) {
+    if (expires <= now) state.sessions.delete(token);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // 时间：公历日期 ↔ 本地日（按规则时区偏移），不依赖服务器本地时区
@@ -202,7 +338,40 @@ function parseSettingsInput(body) {
   }
   if (!isInt(body.log_keep) || body.log_keep < 1) throw new BadRequest('log_keep 必须是不小于 1 的整数');
   out.log_keep = body.log_keep;
+  if (body.username !== undefined) {
+    if (!isStr(body.username)) throw new BadRequest('用户名必须为字符串');
+    const username = body.username.trim();
+    if (!username) throw new BadRequest('用户名不能为空');
+    if ([...username].length > 64) throw new BadRequest('用户名最多 64 个字符');
+    if (/[\u0000-\u001f\u007f]/.test(username)) throw new BadRequest('用户名不能包含控制字符');
+    out.username = username;
+  }
+  if (body.password !== undefined) {
+    if (!isStr(body.password)) throw new BadRequest('密码必须为字符串');
+    if (body.password) {
+      if (Buffer.byteLength(body.password, 'utf8') > 256) throw new BadRequest('密码最多 256 字节');
+      if (!body.password.trim()) throw new BadRequest('密码不能全为空白');
+      out.password = body.password;
+    }
+  }
+  if (body.deny_public !== undefined) {
+    if (typeof body.deny_public !== 'boolean') throw new BadRequest('deny_public 必须为布尔值');
+    out.deny_public = body.deny_public;
+  }
   return out;
+}
+
+function parseAuthCredentials(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new BadRequest('请求体必须是 JSON 对象');
+  const username = isStr(body.username) ? body.username.trim() : '';
+  const password = isStr(body.password) ? body.password : '';
+  if (!username) throw new BadRequest('用户名不能为空');
+  if ([...username].length > 64) throw new BadRequest('用户名最多 64 个字符');
+  if (/[\u0000-\u001f\u007f]/.test(username)) throw new BadRequest('用户名不能包含控制字符');
+  if (!password) throw new BadRequest('密码不能为空');
+  if (Buffer.byteLength(password, 'utf8') > 256) throw new BadRequest('密码最多 256 字节');
+  if (!password.trim()) throw new BadRequest('密码不能全为空白');
+  return { username, password };
 }
 
 // ---------------------------------------------------------------------------
@@ -423,6 +592,14 @@ function createInitialState() {
       log_keep: 500,
       listen: '127.0.0.1:8090',
     },
+    auth: {
+      initialized: false,
+      username: '',
+      passwordHash: '',
+      denyPublic: true,
+    },
+    sessions: new Map(),
+    loginFailures: new Map(),
     accounts: [],
     runs: [],
   };
@@ -547,13 +724,32 @@ function buildStatus(state) {
   };
 }
 
-function settingsView(state) {
-  return { ...state.settings, server_time: now(), config_version: state.configVersion, version: '0.1.0' };
+function authStateView(state, req, authenticated) {
+  return {
+    initialized: state.auth.initialized,
+    authenticated,
+    deny_public: state.auth.denyPublic,
+    client_lan: isLanClient(req),
+    ...(authenticated ? { username: state.auth.username } : {}),
+  };
+}
+
+function settingsView(state, req) {
+  return {
+    ...state.settings,
+    username: state.auth.username,
+    has_password: Boolean(state.auth.passwordHash),
+    deny_public: state.auth.denyPublic,
+    client_lan: isLanClient(req),
+    server_time: now(),
+    config_version: state.configVersion,
+    version: '0.1.0',
+  };
 }
 
 function exportConfig(state, redact) {
   return {
-    version: 1,
+    version: 2,
     accounts: state.accounts.map((a) => ({
       id: a.id,
       name: a.name,
@@ -563,7 +759,12 @@ function exportConfig(state, redact) {
       rule: a.rule,
     })),
     rules: { default: state.rules.default },
-    settings: { ...state.settings },
+    settings: {
+      ...state.settings,
+      auth_username: state.auth.username,
+      auth_password_hash: redact ? '' : state.auth.passwordHash,
+      deny_public: state.auth.denyPublic,
+    },
   };
 }
 
@@ -620,6 +821,84 @@ async function handleApi(ctx, req, res, url) {
   const method = req.method;
   const p = url.pathname;
   let m;
+
+  // 「禁止公网访问」在初始化之后生效；否则首次部署会被挡在初始化页面之外。
+  if (state.auth.initialized && state.auth.denyPublic && !isLanClient(req)) {
+    return fail(res, 403, 'forbidden_public', '已启用「禁止公网访问」，当前仅允许局域网或本机访问');
+  }
+
+  if (method === 'GET' && p === '/api/auth/state') {
+    return ok(res, authStateView(state, req, isSessionValid(state, req)));
+  }
+  if (method === 'POST' && p === '/api/auth/setup') {
+    const body = await readJson(req);
+    const { username, password } = parseAuthCredentials(body);
+    if (body.deny_public !== undefined && typeof body.deny_public !== 'boolean') {
+      throw new BadRequest('deny_public 必须为布尔值');
+    }
+    if (state.auth.initialized) throw new Conflict('管理员账号已经设置');
+    const denyPublic = body.deny_public === undefined ? true : body.deny_public;
+    state.auth.passwordHash = hashPassword(password);
+    state.auth.username = username;
+    state.auth.denyPublic = denyPublic;
+    state.auth.initialized = true;
+    state.sessions.clear();
+    state.loginFailures.clear();
+    const token = crypto.randomBytes(32).toString('hex');
+    state.sessions.set(token, Date.now() + SESSION_TTL_MS);
+    bumpVersion(state);
+    return ok(res, authStateView(state, req, true), { 'Set-Cookie': sessionCookie(token) });
+  }
+  if (method === 'POST' && p === '/api/auth/login') {
+    const body = await readJson(req);
+    if (!state.auth.initialized) {
+      return fail(res, 401, 'setup_required', '请先设置管理员用户名和密码');
+    }
+    const username = isStr(body.username) ? body.username.trim() : '';
+    const password = isStr(body.password) ? body.password : '';
+    const key = clientKey(req);
+    const nowMs = Date.now();
+    const failure = state.loginFailures.get(key);
+    if (failure && failure.lockedUntil > nowMs) {
+      const remaining = Math.ceil((failure.lockedUntil - nowMs) / 1000);
+      return fail(res, 429, 'too_many_attempts', `登录尝试次数过多，请 ${remaining} 秒后再试`);
+    }
+    if (failure && failure.lastFailedAt + LOGIN_FAILURE_MEMORY_MS <= nowMs && failure.lockedUntil <= nowMs) {
+      state.loginFailures.delete(key);
+    }
+    const userOk = constantTimeEqual(username, state.auth.username);
+    const passOk = verifyPassword(password, state.auth.passwordHash);
+    if (!userOk || !passOk) {
+      const prev = state.loginFailures.get(key) || { attempts: 0, lockedUntil: 0, lastFailedAt: 0 };
+      prev.attempts += 1;
+      prev.lastFailedAt = nowMs;
+      let message = '用户名或密码错误';
+      if (prev.attempts >= MAX_LOGIN_ATTEMPTS) {
+        prev.attempts = 0;
+        prev.lockedUntil = nowMs + LOGIN_LOCK_MS;
+        message = `用户名或密码错误；连续失败次数过多，已锁定 ${Math.floor(LOGIN_LOCK_MS / 1000)} 秒`;
+      }
+      state.loginFailures.set(key, prev);
+      return fail(res, 401, 'invalid_credentials', message);
+    }
+    state.loginFailures.delete(key);
+    pruneSessions(state);
+    const token = crypto.randomBytes(32).toString('hex');
+    state.sessions.set(token, Date.now() + SESSION_TTL_MS);
+    return ok(res, authStateView(state, req, true), { 'Set-Cookie': sessionCookie(token) });
+  }
+  if (method === 'POST' && p === '/api/auth/logout') {
+    const token = sessionToken(req);
+    if (token) state.sessions.delete(token);
+    return ok(res, { logged_out: true }, { 'Set-Cookie': clearSessionCookie() });
+  }
+
+  if (!state.auth.initialized) {
+    return fail(res, 401, 'setup_required', '请先设置管理员用户名和密码');
+  }
+  if (!isSessionValid(state, req)) {
+    return fail(res, 401, 'unauthorized', '请先登录');
+  }
 
   if (method === 'GET' && p === '/api/status') return ok(res, buildStatus(state));
 
@@ -726,12 +1005,29 @@ async function handleApi(ctx, req, res, url) {
   }
 
   if (p === '/api/settings') {
-    if (method === 'GET') return ok(res, settingsView(state));
+    if (method === 'GET') return ok(res, settingsView(state, req));
     if (method === 'PUT') {
       const parsed = parseSettingsInput(await readJson(req));
-      Object.assign(state.settings, parsed);
+      const { username, password, deny_public, ...plainSettings } = parsed;
+      Object.assign(state.settings, plainSettings);
+      let credentialsChanged = false;
+      if (username !== undefined && username !== state.auth.username) {
+        state.auth.username = username;
+        credentialsChanged = true;
+      }
+      if (password !== undefined) {
+        state.auth.passwordHash = hashPassword(password);
+        credentialsChanged = true;
+      }
+      if (deny_public !== undefined) state.auth.denyPublic = deny_public;
+      if (credentialsChanged) {
+        const keep = sessionToken(req);
+        for (const token of [...state.sessions.keys()]) {
+          if (token !== keep) state.sessions.delete(token);
+        }
+      }
       bumpVersion(state);
-      return ok(res, settingsView(state));
+      return ok(res, settingsView(state, req));
     }
     throw new NotFound('接口不存在或请求方法不支持');
   }
@@ -749,6 +1045,7 @@ async function handleApi(ctx, req, res, url) {
     if (!body.settings || typeof body.settings !== 'object') throw new BadRequest('缺少 settings');
     const defaultRule = validateRule(body.rules.default);
     const parsedSettings = parseSettingsInput(body.settings);
+    const { username, password, deny_public, ...plainSettings } = parsedSettings;
     const accounts = body.accounts.map((raw, i) => {
       if (!raw || typeof raw !== 'object') throw new BadRequest(`accounts[${i}] 必须是对象`);
       const name = isStr(raw.name) ? raw.name.trim() : '';
@@ -778,9 +1075,36 @@ async function handleApi(ctx, req, res, url) {
     state.rules.default = defaultRule;
     state.settings = {
       ...state.settings,
-      ...parsedSettings,
+      ...plainSettings,
       ...(isStr(body.settings.listen) && body.settings.listen ? { listen: body.settings.listen } : {}),
     };
+    let authChanged = false;
+    if (isStr(body.settings.auth_username)) {
+      const username = body.settings.auth_username.trim();
+      if (username && username !== state.auth.username) {
+        state.auth.username = username;
+        authChanged = true;
+      }
+    }
+    if (isStr(body.settings.auth_password_hash) && body.settings.auth_password_hash) {
+      if (!body.settings.auth_password_hash.startsWith('pbkdf2_sha256$')) {
+        throw new BadRequest('登录密码哈希格式不合法');
+      }
+      state.auth.passwordHash = body.settings.auth_password_hash;
+      authChanged = true;
+    }
+    if (typeof body.settings.deny_public === 'boolean') state.auth.denyPublic = body.settings.deny_public;
+    if (username !== undefined) {
+      state.auth.username = username;
+      authChanged = true;
+    }
+    if (password !== undefined) {
+      state.auth.passwordHash = hashPassword(password);
+      authChanged = true;
+    }
+    if (deny_public !== undefined) state.auth.denyPublic = deny_public;
+    state.auth.initialized = Boolean(state.auth.username && state.auth.passwordHash);
+    if (authChanged) state.sessions.clear();
     state.runs = [];
     bumpVersion(state);
     return ok(res, { imported: true });
@@ -793,17 +1117,18 @@ async function handleApi(ctx, req, res, url) {
 // HTTP 基础：信封、静态文件
 // ---------------------------------------------------------------------------
 
-function send(res, status, payload) {
+function send(res, status, payload, headers = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
     'Cache-Control': 'no-store',
+    ...headers,
   });
   res.end(body);
 }
-const ok = (res, data) => send(res, 200, { ok: true, data });
-const fail = (res, status, code, message) => send(res, status, { ok: false, error: { code, message } });
+const ok = (res, data, headers) => send(res, 200, { ok: true, data }, headers);
+const fail = (res, status, code, message, headers) => send(res, status, { ok: false, error: { code, message } }, headers);
 
 function sendText(res, status, text) {
   res.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });

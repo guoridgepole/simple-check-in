@@ -112,6 +112,14 @@ export interface Settings {
   app_version_rev: string;
   egress_base: string;
   log_keep: number;
+  /** 管理界面登录用户名 */
+  username: string;
+  /** 是否已设置登录密码（密码本身不返回） */
+  has_password: boolean;
+  /** 是否禁止从公网访问管理界面 */
+  deny_public: boolean;
+  /** 当前请求是否来自局域网/本机（只读） */
+  client_lan: boolean;
   /** 以下只读 */
   listen: string;
   server_time: number;
@@ -119,8 +127,32 @@ export interface Settings {
   version: string;
 }
 
-/** PUT /api/settings 只接受可写的四个字段。 */
-export type SettingsInput = Pick<Settings, 'app_version' | 'app_version_rev' | 'egress_base' | 'log_keep'>;
+/** PUT /api/settings 接受的可写字段；password 省略或空串表示不修改。 */
+export interface SettingsInput {
+  app_version: string;
+  app_version_rev: string;
+  egress_base: string;
+  log_keep: number;
+  username: string;
+  password?: string;
+  deny_public: boolean;
+}
+
+/** 登录/初始化状态（GET /api/auth/state，无需登录）。 */
+export interface AuthState {
+  initialized: boolean;
+  authenticated: boolean;
+  deny_public: boolean;
+  client_lan: boolean;
+  /** 仅已登录时返回 */
+  username?: string;
+}
+
+export interface AuthSetupInput {
+  username: string;
+  password: string;
+  deny_public: boolean;
+}
 
 export interface StatusAccount {
   id: string;
@@ -155,6 +187,9 @@ export interface Envelope<T> {
   data?: T;
   error?: { code?: string; message?: string };
 }
+
+/** 会话失效/需要重新认证时派发，由应用入口统一回到登录或初始化页。 */
+export const AUTH_REQUIRED_EVENT = 'sci-auth-required';
 
 // ---------- fetch 封装 ----------
 
@@ -199,6 +234,7 @@ async function request<T>(method: string, path: string, body?: unknown, opts: Re
     try {
       res = await fetch(`${API_BASE}${path}`, {
         method,
+        credentials: 'same-origin',
         headers:
           body === undefined
             ? { Accept: 'application/json' }
@@ -228,8 +264,10 @@ async function request<T>(method: string, path: string, body?: unknown, opts: Re
       );
     }
     if (!json.ok) {
+      const code = json.error?.code ?? 'unknown';
+      notifyAuthRequired(code, path);
       throw new ApiError(
-        json.error?.code ?? 'unknown',
+        code,
         json.error?.message ?? `请求失败（HTTP ${res.status}）`,
         res.status,
       );
@@ -241,7 +279,24 @@ async function request<T>(method: string, path: string, body?: unknown, opts: Re
   }
 }
 
+/**
+ * 全局会话失效通知：除登录状态查询外，任何接口返回未登录/需要初始化/公网禁止访问
+ * 都通知应用入口重新引导（刷新后落到登录/初始化/禁止访问页面）。
+ */
+function notifyAuthRequired(code: string, path: string): void {
+  if (path === '/auth/state') return;
+  if (code !== 'unauthorized' && code !== 'setup_required' && code !== 'forbidden_public') return;
+  window.dispatchEvent(new CustomEvent(AUTH_REQUIRED_EVENT, { detail: { code } }));
+}
+
 // ---------- 接口 ----------
+
+export const getAuthState = () => request<AuthState>('GET', '/auth/state');
+export const setupAuth = (input: AuthSetupInput) =>
+  request<AuthState>('POST', '/auth/setup', input, { timeoutMs: 30000 });
+export const login = (username: string, password: string) =>
+  request<AuthState>('POST', '/auth/login', { username, password }, { timeoutMs: 30000 });
+export const logout = () => request<{ logged_out: boolean }>('POST', '/auth/logout');
 
 export const getStatus = () => request<Status>('GET', '/status');
 export const listKinds = () => request<Kind[]>('GET', '/kinds');
@@ -280,7 +335,10 @@ export const putSettings = (input: SettingsInput) => request<Settings>('PUT', '/
 export async function exportConfig(redact: boolean): Promise<Blob> {
   let res: Response;
   try {
-    res = await fetch(`${API_BASE}/export${redact ? '?redact=1' : ''}`, { cache: 'no-store' });
+    res = await fetch(`${API_BASE}/export${redact ? '?redact=1' : ''}`, {
+      cache: 'no-store',
+      credentials: 'same-origin',
+    });
   } catch (e) {
     throw new ApiError('network', `无法连接服务器（${e instanceof Error ? e.message : '网络错误'}）`, 0);
   }
@@ -292,10 +350,18 @@ export async function exportConfig(redact: boolean): Promise<Blob> {
     json = null;
   }
   if (isEnvelope(json) && !json.ok) {
-    throw new ApiError(json.error?.code ?? 'unknown', json.error?.message ?? `导出失败（HTTP ${res.status}）`, res.status);
+    const code = json.error?.code ?? 'unknown';
+    notifyAuthRequired(code, '/export');
+    throw new ApiError(code, json.error?.message ?? `导出失败（HTTP ${res.status}）`, res.status);
   }
   if (!res.ok) throw new ApiError('http', `导出失败（HTTP ${res.status}）`, res.status);
-  return new Blob([text], { type: res.headers.get('content-type') ?? 'application/json' });
+  // 接口成功时返回 { ok: true, data: 配置 }；导出的文件只保存配置本身，方便直接导入。
+  const config = isEnvelope(json) ? json.data : json;
+  return new Blob([JSON.stringify(config, null, 2)], { type: 'application/json' });
 }
 
-export const importConfig = (config: unknown) => request<{ imported: boolean }>('POST', '/import', config, { timeoutMs: 30000 });
+export const importConfig = (config: unknown) => {
+  // 兼容旧版导出的信封文件 {ok:true,data:配置}。
+  const payload = isEnvelope(config) && config.ok ? config.data : config;
+  return request<{ imported: boolean }>('POST', '/import', payload, { timeoutMs: 30000 });
+};

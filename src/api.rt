@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::auth;
 use crate::config::{Account, Config};
 use crate::http::server::{HttpRequest, HttpResponse};
 use crate::json::{self, Json};
@@ -43,6 +44,10 @@ pub struct AppState {
     pub store: Mutex<RunStore>,
     pub queue: Mutex<Vec<Queued>>,
     pub sched: Mutex<SchedState>,
+    /// 管理界面会话（内存中；重启后需重新登录）。
+    pub sessions: Mutex<Vec<auth::Session>>,
+    /// 登录失败限速记录（按客户端地址）。
+    pub login_failures: Mutex<Vec<auth::LoginFailure>>,
     pub started_at: i64,
 }
 
@@ -126,6 +131,8 @@ impl AppState {
             store: Mutex::new(store),
             queue: Mutex::new(Vec::new()),
             sched: Mutex::new(SchedState { next_at: Vec::new(), retry: Vec::new() }),
+            sessions: Mutex::new(Vec::new()),
+            login_failures: Mutex::new(Vec::new()),
             started_at: rand::now_unix(),
         });
         Ok(state)
@@ -177,34 +184,253 @@ impl AppState {
     fn api_client(config: &Config) -> api::ApiClient {
         api::ApiClient::new(&config.settings.proxy_host, &config.settings.app_version, &config.settings.app_version_rev)
     }
+
+    /// 当前请求是否带有有效会话。
+    #[unconfined]
+    fn authenticated(&self, req: &HttpRequest) -> bool {
+        let token = match auth::session_token(req) {
+            Some(t) => t,
+            None => return false,
+        };
+        let now = self.now();
+        let mut sessions = self.sessions.lock();
+        auth::session_valid(&mut sessions, &token, now)
+    }
+
+    #[unconfined]
+    fn create_session(&self) -> String {
+        let now = self.now();
+        let mut sessions = self.sessions.lock();
+        auth::create_session(&mut sessions, now)
+    }
+
+    #[unconfined]
+    fn revoke_current_session(&self, req: &HttpRequest) {
+        if let Some(token) = auth::session_token(req) {
+            let mut sessions = self.sessions.lock();
+            auth::revoke_session(&mut sessions, &token);
+        }
+    }
+
+    /// 凭据变更后踢掉其他会话，保留当前请求的会话。
+    #[unconfined]
+    fn revoke_other_sessions(&self, req: &HttpRequest) {
+        match auth::session_token(req) {
+            Some(token) => {
+                let mut sessions = self.sessions.lock();
+                auth::revoke_other_sessions(&mut sessions, &token);
+            }
+            None => {
+                let mut sessions = self.sessions.lock();
+                sessions.clear();
+            }
+        }
+    }
 }
 
 impl crate::http::server::Handler for AppState {
     #[unconfined]
     fn handle(&self, request: &HttpRequest) -> HttpResponse {
-        let outcome = self.route(request);
-        let (status, body) = match outcome {
-            Ok(data) => {
-                let mut env = Json::obj();
-                env.set("ok", Json::Bool(true));
-                env.set("data", data);
-                (200, env.to_string())
+        let config = self.config();
+        let initialized = config.settings.auth_initialized();
+        let client_lan = auth::is_lan_client(request);
+
+        // 「禁止公网访问」在首次初始化之后才生效：否则公网用户会被挡在设置页外，永远无法初始化。
+        if initialized && config.settings.deny_public && !client_lan {
+            return envelope(
+                Err(ApiError {
+                    status: 403,
+                    code: "forbidden_public",
+                    message: "已启用「禁止公网访问」，当前仅允许局域网或本机访问".to_string(),
+                }),
+                None,
+            );
+        }
+
+        let method = request.method.as_str();
+        let path = request.path.as_str();
+        match (method, path) {
+            ("GET", "/api/auth/state") => return envelope(self.auth_state(request), None),
+            ("POST", "/api/auth/setup") => {
+                return match self.auth_setup(request) {
+                    Ok((data, cookie)) => envelope(Ok(data), Some(cookie)),
+                    Err(e) => envelope(Err(e), None),
+                };
             }
-            Err(e) => {
-                let mut err = Json::obj();
-                err.set("code", Json::Str(e.code.to_string()));
-                err.set("message", Json::Str(e.message));
-                let mut env = Json::obj();
-                env.set("ok", Json::Bool(false));
-                env.set("error", err);
-                (e.status, env.to_string())
+            ("POST", "/api/auth/login") => {
+                return match self.auth_login(request) {
+                    Ok((data, cookie)) => envelope(Ok(data), Some(cookie)),
+                    Err(e) => envelope(Err(e), None),
+                };
             }
-        };
-        HttpResponse::json(status, &body)
+            ("POST", "/api/auth/logout") => {
+                self.revoke_current_session(request);
+                let mut data = Json::obj();
+                data.set("logged_out", Json::Bool(true));
+                return envelope(Ok(data), Some(auth::clear_cookie()));
+            }
+            _ => {}
+        }
+
+        if !initialized {
+            return envelope(
+                Err(ApiError {
+                    status: 401,
+                    code: "setup_required",
+                    message: "请先设置管理员用户名和密码".to_string(),
+                }),
+                None,
+            );
+        }
+        if !self.authenticated(request) {
+            return envelope(
+                Err(ApiError { status: 401, code: "unauthorized", message: "请先登录".to_string() }),
+                None,
+            );
+        }
+        envelope(self.route(request), None)
     }
 }
 
+#[unconfined]
+fn envelope(outcome: Result<Json, ApiError>, cookie: Option<String>) -> HttpResponse {
+    let (status, body) = match outcome {
+        Ok(data) => {
+            let mut env = Json::obj();
+            env.set("ok", Json::Bool(true));
+            env.set("data", data);
+            (200, env.to_string())
+        }
+        Err(e) => {
+            let mut err = Json::obj();
+            err.set("code", Json::Str(e.code.to_string()));
+            err.set("message", Json::Str(e.message));
+            let mut env = Json::obj();
+            env.set("ok", Json::Bool(false));
+            env.set("error", err);
+            (e.status, env.to_string())
+        }
+    };
+    let mut response = HttpResponse::json(status, &body);
+    if let Some(c) = cookie {
+        response.headers.push(("Set-Cookie".to_string(), c));
+    }
+    response
+}
+
 impl AppState {
+    /// 登录状态（公开接口）：前端据此决定显示初始化、登录还是主界面。
+    #[unconfined]
+    fn auth_state(&self, req: &HttpRequest) -> Result<Json, ApiError> {
+        let initialized = self.config().settings.auth_initialized();
+        let authenticated = initialized && self.authenticated(req);
+        Ok(self.auth_state_value(req, authenticated))
+    }
+
+    /// 生成 AuthState；`authenticated` 由调用方给出（登录/初始化成功时当前请求还没有 Cookie）。
+    #[unconfined]
+    fn auth_state_value(&self, req: &HttpRequest, authenticated: bool) -> Json {
+        let config = self.config();
+        let initialized = config.settings.auth_initialized();
+        let mut data = Json::obj();
+        data.set("initialized", Json::Bool(initialized));
+        data.set("authenticated", Json::Bool(initialized && authenticated));
+        data.set("deny_public", Json::Bool(config.settings.deny_public));
+        data.set("client_lan", Json::Bool(auth::is_lan_client(req)));
+        if initialized && authenticated {
+            data.set("username", Json::Str(config.settings.auth_username.clone()));
+        }
+        data
+    }
+
+    /// 首次初始化：设置管理员用户名、密码与「禁止公网访问」，并直接建立会话。
+    #[unconfined]
+    fn auth_setup(&self, req: &HttpRequest) -> Result<(Json, String), ApiError> {
+        let body = self.parse_body(req)?;
+        let username = body.get("username").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let password = body.get("password").and_then(|x| x.as_str()).unwrap_or("");
+        let deny_public = match body.get("deny_public") {
+            None => true,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => return Err(ApiError::bad("deny_public 必须为布尔值".to_string())),
+            },
+        };
+        auth::validate_username(&username).map_err(ApiError::bad)?;
+        auth::validate_password(password).map_err(ApiError::bad)?;
+        if self.config().settings.auth_initialized() {
+            return Err(ApiError::conflict("管理员账号已经设置".to_string()));
+        }
+        let hash = auth::hash_password(password);
+        let mut guard = self.config.lock();
+        if guard.settings.auth_initialized() {
+            return Err(ApiError::conflict("管理员账号已经设置".to_string()));
+        }
+        let mut next = guard.clone();
+        next.settings.auth_username = username;
+        next.settings.auth_password_hash = hash;
+        next.settings.deny_public = deny_public;
+        next.validate().map_err(ApiError::bad)?;
+        next.save(&self.config_path).map_err(|e| ApiError { status: 500, code: "internal", message: e })?;
+        *guard = next;
+        drop(guard);
+        self.version.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut sessions = self.sessions.lock();
+            sessions.clear();
+        }
+        let token = self.create_session();
+        Ok((self.auth_state_value(req, true), auth::session_cookie(&token)))
+    }
+
+    /// 登录：校验用户名与口令，成功后签发会话 Cookie。
+    #[unconfined]
+    fn auth_login(&self, req: &HttpRequest) -> Result<(Json, String), ApiError> {
+        let body = self.parse_body(req)?;
+        let username = body.get("username").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let password = body.get("password").and_then(|x| x.as_str()).unwrap_or("");
+        let config = self.config();
+        if !config.settings.auth_initialized() {
+            return Err(ApiError {
+                status: 401,
+                code: "setup_required",
+                message: "请先设置管理员用户名和密码".to_string(),
+            });
+        }
+        let now = self.now();
+        let key = auth::client_key(req);
+        {
+            let mut failures = self.login_failures.lock();
+            let remaining = auth::login_lock_remaining(&mut failures, &key, now);
+            if remaining > 0 {
+                return Err(ApiError {
+                    status: 429,
+                    code: "too_many_attempts",
+                    message: format!("登录尝试次数过多，请 {} 秒后再试", remaining),
+                });
+            }
+        }
+        let user_ok = auth::constant_time_eq(&username, &config.settings.auth_username);
+        let pass_ok = auth::verify_password(password, &config.settings.auth_password_hash);
+        if !(user_ok && pass_ok) {
+            let mut failures = self.login_failures.lock();
+            let locked = auth::record_login_failure(&mut failures, &key, now);
+            drop(failures);
+            let message = if locked > 0 {
+                format!("用户名或密码错误；连续失败次数过多，已锁定 {} 秒", locked)
+            } else {
+                "用户名或密码错误".to_string()
+            };
+            return Err(ApiError { status: 401, code: "invalid_credentials", message });
+        }
+        {
+            let mut failures = self.login_failures.lock();
+            auth::clear_login_failures(&mut failures, &key);
+        }
+        let token = self.create_session();
+        Ok((self.auth_state_value(req, true), auth::session_cookie(&token)))
+    }
+
     #[unconfined]
     fn route(&self, req: &HttpRequest) -> Result<Json, ApiError> {
         let segments: Vec<&str> = req.path.split('/').filter(|s| !s.is_empty()).collect();
@@ -224,10 +450,16 @@ impl AppState {
             ("GET", ["api", "rules", "preview"]) => self.rules_preview(req),
             ("GET", ["api", "runs"]) => self.list_runs(req),
             ("GET", ["api", "runs", id]) => self.get_run(id),
-            ("GET", ["api", "settings"]) => self.get_settings(),
-            ("PUT", ["api", "settings"]) => self.put_settings(&self.parse_body(req)?),
+            ("GET", ["api", "settings"]) => self.get_settings(req),
+            ("PUT", ["api", "settings"]) => {
+                let body = self.parse_body(req)?;
+                self.put_settings(req, &body)
+            }
             ("GET", ["api", "export"]) => self.export(req),
-            ("POST", ["api", "import"]) => self.import(&self.parse_body(req)?),
+            ("POST", ["api", "import"]) => {
+                let body = self.parse_body(req)?;
+                self.import(req, &body)
+            }
             (_, ["api", ..]) => Err(ApiError::not_found("接口不存在或方法不支持".to_string())),
             _ => Err(ApiError::not_found("接口不存在".to_string())),
         }
@@ -544,7 +776,7 @@ impl AppState {
     }
 
     #[unconfined]
-    fn get_settings(&self) -> Result<Json, ApiError> {
+    fn get_settings(&self, req: &HttpRequest) -> Result<Json, ApiError> {
         let config = self.config();
         let mut s = Json::obj();
         s.set("app_version", Json::Str(config.settings.app_version.clone()));
@@ -553,6 +785,10 @@ impl AppState {
         s.set("proxy_host", Json::Str(config.settings.proxy_host.clone()));
         s.set("log_keep", Json::Int(config.settings.log_keep));
         s.set("listen", Json::Str(config.settings.listen.clone()));
+        s.set("username", Json::Str(config.settings.auth_username.clone()));
+        s.set("has_password", Json::Bool(!config.settings.auth_password_hash.is_empty()));
+        s.set("deny_public", Json::Bool(config.settings.deny_public));
+        s.set("client_lan", Json::Bool(auth::is_lan_client(req)));
         s.set("server_time", Json::Int(self.now()));
         s.set("config_version", Json::Int(i64::try_from(self.version.load(Ordering::SeqCst)).unwrap()));
         s.set("version", Json::Str(env_version()));
@@ -560,8 +796,9 @@ impl AppState {
     }
 
     #[unconfined]
-    fn put_settings(&self, body: &Json) -> Result<Json, ApiError> {
+    fn put_settings(&self, req: &HttpRequest, body: &Json) -> Result<Json, ApiError> {
         let mut config = self.config();
+        let mut credentials_changed = false;
         if let Some(v) = body.get("app_version").and_then(|x| x.as_str()) {
             if v.trim().is_empty() {
                 return Err(ApiError::bad("App 版本不能为空".to_string()));
@@ -584,8 +821,39 @@ impl AppState {
         if let Some(v) = body.get("listen").and_then(|x| x.as_str()) {
             config.settings.listen = v.trim().to_string();
         }
+        if let Some(v) = body.get("username") {
+            let username = match v.as_str() {
+                Some(s) => s.trim(),
+                None => return Err(ApiError::bad("用户名必须为字符串".to_string())),
+            };
+            auth::validate_username(username).map_err(ApiError::bad)?;
+            if username != config.settings.auth_username {
+                config.settings.auth_username = username.to_string();
+                credentials_changed = true;
+            }
+        }
+        if let Some(v) = body.get("password") {
+            let password = match v.as_str() {
+                Some(s) => s,
+                None => return Err(ApiError::bad("密码必须为字符串".to_string())),
+            };
+            if !password.is_empty() {
+                auth::validate_password(password).map_err(ApiError::bad)?;
+                config.settings.auth_password_hash = auth::hash_password(password);
+                credentials_changed = true;
+            }
+        }
+        if let Some(v) = body.get("deny_public") {
+            match v.as_bool() {
+                Some(b) => config.settings.deny_public = b,
+                None => return Err(ApiError::bad("deny_public 必须为布尔值".to_string())),
+            }
+        }
         self.replace_config(config)?;
-        self.get_settings()
+        if credentials_changed {
+            self.revoke_other_sessions(req);
+        }
+        self.get_settings(req)
     }
 
     #[unconfined]
@@ -616,6 +884,18 @@ impl AppState {
                             }
                         }
                     }
+                    // 脱敏导出不包含登录口令哈希：导入时见到空哈希会保留现有口令。
+                    if entries[i].0 == "settings" {
+                        if let Json::Obj(fields) = &mut entries[i].1 {
+                            let mut f = 0usize;
+                            while f < fields.len() {
+                                if fields[f].0 == "auth_password_hash" {
+                                    fields[f].1 = Json::Str(String::new());
+                                }
+                                f += 1;
+                            }
+                        }
+                    }
                     i += 1;
                 }
             }
@@ -624,10 +904,39 @@ impl AppState {
     }
 
     #[unconfined]
-    fn import(&self, body: &Json) -> Result<Json, ApiError> {
-        let mut config = Config::from_json(body).map_err(ApiError::bad)?;
+    fn import(&self, req: &HttpRequest, body: &Json) -> Result<Json, ApiError> {
+        // 兼容旧版前端导出的 `{ok:true,data:config}` 信封文件；正常导出/导入的载荷是配置本身。
+        let mut config_json = body;
+        if body.get("ok").and_then(|x| x.as_bool()).is_some() {
+            if let Some(inner) = body.get("data") {
+                config_json = inner;
+            }
+        }
+        let mut config = Config::from_json(config_json).map_err(ApiError::bad)?;
         // 脱敏值（`****xxxx`）不覆盖已有账号的真实凭据：导入脱敏导出文件时保留原值。
         let current = self.config();
+        // 旧版导出文件没有认证字段；脱敏导出没有口令哈希。保留当前认证设置，
+        // 避免导入备份把管理界面重置为“未初始化”或被脱敏值覆盖。
+        match config_json.get("settings") {
+            Some(s) => {
+                if s.get("auth_username").is_none() {
+                    config.settings.auth_username = current.settings.auth_username.clone();
+                }
+                if s.get("auth_password_hash").is_none() || config.settings.auth_password_hash.is_empty() {
+                    config.settings.auth_password_hash = current.settings.auth_password_hash.clone();
+                }
+                if s.get("deny_public").is_none() {
+                    config.settings.deny_public = current.settings.deny_public;
+                }
+            }
+            None => {
+                config.settings.auth_username = current.settings.auth_username.clone();
+                config.settings.auth_password_hash = current.settings.auth_password_hash.clone();
+                config.settings.deny_public = current.settings.deny_public;
+            }
+        }
+        let auth_changed = config.settings.auth_username != current.settings.auth_username
+            || config.settings.auth_password_hash != current.settings.auth_password_hash;
         let mut i = 0usize;
         while i < config.accounts.len() {
             let incoming = &mut config.accounts[i];
@@ -646,6 +955,10 @@ impl AppState {
             i += 1;
         }
         self.replace_config(config)?;
+        if auth_changed {
+            let mut sessions = self.sessions.lock();
+            sessions.clear();
+        }
         let mut data = Json::obj();
         data.set("imported", Json::Bool(true));
         Ok(data)

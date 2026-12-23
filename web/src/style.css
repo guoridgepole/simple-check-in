@@ -1142,6 +1142,99 @@ dialog.modal::backdrop {
   text-align: center;
 }
 
+/* ---------- 登录 / 初始化 / 访问限制 ---------- */
+
+/* 未登录时不展示站内导航与账号操作 */
+body.auth-mode .nav,
+body.auth-mode .nav-toggle,
+body.auth-mode #auth-user,
+body.auth-mode #logout-btn {
+  display: none !important;
+}
+
+.auth-user {
+  color: var(--muted);
+  font-size: 13px;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.auth-wrap {
+  width: 100%;
+  max-width: 440px;
+  margin: 56px auto 0;
+}
+.auth-card {
+  padding: 22px;
+}
+.auth-head {
+  margin-bottom: 16px;
+}
+.auth-head p {
+  margin: 6px 0 0;
+}
+.auth-form .field {
+  margin-bottom: 14px;
+}
+.auth-form .alert {
+  margin-bottom: 12px;
+}
+.auth-actions {
+  margin-top: 4px;
+}
+.auth-actions .btn {
+  min-width: 120px;
+}
+.auth-check {
+  gap: 6px;
+}
+.auth-check .checkbox {
+  font-weight: 600;
+  font-size: 13px;
+}
+
+/* ---------- 设置：访问安全 ---------- */
+
+.security-block {
+  margin-top: 4px;
+  border-top: 1px solid var(--border);
+  padding-top: 4px;
+}
+.security-row {
+  display: grid;
+  grid-template-columns: 120px minmax(0, 1fr);
+  gap: 4px 14px;
+  align-items: start;
+  padding: 10px 0;
+}
+.security-row + .security-row {
+  border-top: 1px dashed var(--border);
+}
+.security-label {
+  font-weight: 600;
+  font-size: 13px;
+  padding-top: 7px;
+}
+.security-control {
+  min-width: 0;
+}
+.security-control .input {
+  max-width: 420px;
+}
+.security-control .hint {
+  margin-top: 5px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.security-control input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 8px 0 0;
+  accent-color: var(--primary);
+}
+
 /* ---------- 响应式 ---------- */
 
 @media (max-width: 900px) {
@@ -1203,6 +1296,19 @@ dialog.modal::backdrop {
     bottom: 16px;
     max-width: none;
   }
+  .auth-wrap {
+    margin-top: 24px;
+  }
+  .security-row {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+  .security-label {
+    padding-top: 0;
+  }
+  .security-control input[type="checkbox"] {
+    margin-top: 2px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1213,4 +1319,3 @@ dialog.modal::backdrop {
     transition-duration: 0.01ms !important;
   }
 }
-

@@ -1,10 +1,13 @@
-/** 应用入口：hash 路由、导航折叠、主题切换。 */
+/** 应用入口：登录/初始化引导、hash 路由、导航折叠、主题切换。 */
+import { AUTH_REQUIRED_EVENT, ApiError, getAuthState, logout, type AuthState } from './api';
+import { renderBlocked, renderBootError, renderLogin, renderSetup } from './auth-views';
 import { accountsPage } from './pages/accounts';
 import { overviewPage } from './pages/overview';
 import { rulesPage } from './pages/rules';
 import { runsPage } from './pages/runs';
 import { settingsPage } from './pages/settings';
 import { startRouter, type RouteTable } from './router';
+import { errorMessage } from './ui';
 
 const pages: RouteTable = {
   overview: overviewPage,
@@ -15,7 +18,87 @@ const pages: RouteTable = {
 };
 
 const root = document.getElementById('app');
-if (root) startRouter(root, pages, 'overview');
+let appStarted = false;
+let reloadingForAuth = false;
+
+function setAuthMode(auth: boolean): void {
+  document.body.classList.toggle('auth-mode', auth);
+  document.getElementById('nav')?.classList.remove('open');
+  document.getElementById('nav-toggle')?.setAttribute('aria-expanded', 'false');
+}
+
+function showUserChrome(username?: string): void {
+  const user = document.getElementById('auth-user');
+  const logoutBtn = document.getElementById('logout-btn');
+  if (user) {
+    user.textContent = username ?? '';
+    user.classList.toggle('hidden', !username);
+  }
+  if (logoutBtn) logoutBtn.classList.toggle('hidden', !username);
+}
+
+function startApp(state: AuthState): void {
+  setAuthMode(false);
+  showUserChrome(state.username);
+  if (!root) return;
+  if (!appStarted) {
+    appStarted = true;
+    startRouter(root, pages, 'overview');
+  } else {
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+  }
+}
+
+async function bootAuth(): Promise<void> {
+  if (!root) return;
+  setAuthMode(true);
+  showUserChrome();
+  try {
+    const state = await getAuthState();
+    if (!state.initialized) {
+      renderSetup(root, {
+        clientLan: state.client_lan,
+        onDone: (next) => {
+          if (next.deny_public && !next.client_lan) {
+            // 初始化成功，但当前公网访问会被默认开启的「禁止公网访问」立即拦截。
+            renderBlocked(root, '管理员账号已设置。当前为公网访问且已启用「禁止公网访问」，请从局域网或服务器本机重新登录。');
+            return;
+          }
+          startApp(next);
+        },
+      });
+      return;
+    }
+    if (!state.authenticated) {
+      renderLogin(root, { onDone: (next) => startApp(next) });
+      return;
+    }
+    startApp(state);
+  } catch (e) {
+    if (e instanceof ApiError && e.code === 'forbidden_public') {
+      renderBlocked(root, e.message);
+    } else {
+      renderBootError(root, errorMessage(e));
+    }
+  }
+}
+
+// 会话过期/被踢/公网访问被拒绝时，统一重新引导到登录或提示页。
+window.addEventListener(AUTH_REQUIRED_EVENT, () => {
+  if (reloadingForAuth) return;
+  reloadingForAuth = true;
+  location.reload();
+});
+
+document.getElementById('logout-btn')?.addEventListener('click', () => {
+  const btn = document.getElementById('logout-btn') as HTMLButtonElement | null;
+  if (btn) btn.disabled = true;
+  void logout()
+    .catch(() => undefined)
+    .then(() => location.reload());
+});
+
+void bootAuth();
 
 // ---------- 手机端导航折叠 ----------
 
@@ -78,4 +161,3 @@ media.addEventListener('change', () => {
   if (storedTheme() === null) applyTheme();
 });
 applyTheme();
-

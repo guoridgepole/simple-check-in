@@ -50,16 +50,27 @@ deploy/build.sh --web                          # Bazel 验证构建 + 前端
 cd deploy && docker compose up -d --build      # 启动（数据在 ./data）
 ```
 
-浏览器打开 `http://<服务器>:8080/`，在「账号」页添加从什么值得买 App 抓包的 Cookie，点「测试连接」确认登录态。
-管理界面无内置认证，默认只绑定宿主机 `127.0.0.1`；远程访问请用 SSH 隧道（`ssh -L 8080:127.0.0.1:8080 服务器`）
-或置于已有 HTTPS 反向代理之后。确需直接暴露时，可改用 `-p 8080:8080` 并启用
-`deploy/nginx/conf.d/checkin.conf` 中的 Basic Auth。
+浏览器打开 `http://<服务器>:8080/`。**首次打开必须先在「初始化管理员账号」页面设置登录用户名和密码**，
+「禁止公网访问」默认勾选；保存后自动登录。之后每次打开页面都需要先输入该账号和密码。
+
+- **登录**：单管理员账号；用户名/密码只以 PBKDF2-HMAC-SHA256 哈希保存在 `config.json`，会话 Cookie 为
+  `HttpOnly; SameSite=Lax`、7 天有效（进程重启后需重新登录）。
+- **禁止公网访问**：默认开启，在初始化完成后生效。开启时只有局域网/本机访问被放行，公网请求返回 403，
+  静态页面也会被 nginx 的 `auth_request` 直接拦截。如需公网访问，先在局域网登录，到「设置」中取消勾选并保存。
+- 应用按 TCP 对端地址和 nginx 覆盖写入的 `X-Real-IP` 判断来源；如改用其他反向代理，请确保覆盖设置
+  `X-Real-IP`，否则「禁止公网访问」会按代理地址判断。
+- 若通过公网完成首次初始化且保持「禁止公网访问」勾选，保存后公网请求会被立即拒绝；请改从局域网或
+  SSH 隧道访问（`ssh -L 8080:127.0.0.1:8080 服务器`）。
+- 对外暴露时建议置于 HTTPS 反向代理之后（登录密码与 Cookie 需要 HTTPS 保护）。
 若使用绑定目录而非命名卷，需要让容器内的 `app` 用户（uid 100）可写数据目录：`sudo chown 100 ./data`。
 
 ## 运维
 
 - **数据**：数据目录内的 `config.json`（账号 Cookie、规则、设置，权限 600）与 `runs.jsonl`（运行记录，最近 N 条）。
-  备份该目录即可（compose 默认 `deploy/data/`）；**其中含登录凭据，请勿公开**。
+  备份该目录即可（compose 默认 `deploy/data/`）；**其中含账号 Cookie 与登录密码哈希，请勿公开**。
+- **忘记登录密码**：停止服务，编辑 `config.json`，把 `settings.auth_username` 与
+  `settings.auth_password_hash` 置为空串（或删除这两个字段），重启服务后从局域网/本机打开页面，
+  重新设置管理员账号和密码。该操作等同于回到首次初始化状态。
 - **Cookie 更新**：账号标记「需重新登录」后，在「账号 → 编辑」粘贴新 Cookie 保存，再点「测试连接」确认。
 - **日志**：`docker logs -f simple-check-in`（不含凭据）。
 - **手动执行一次**：页面「立即签到」，或 `docker exec simple-check-in /usr/local/bin/simple-check-in --once <账号id> --data-dir /data`。

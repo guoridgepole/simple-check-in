@@ -3,14 +3,71 @@
 Rattle 进程在 `127.0.0.1:8090` 提供 JSON API；nginx 把 `/api/` 反代到它，并直接托管静态页面。
 前端只依赖本文件。后端实现必须与本文件逐字段一致。
 
+管理界面必须登录后使用：除 `/api/auth/*` 外，所有接口都要求有效的 `sci_session` 会话 Cookie。
+首次部署（尚未设置用户名和密码）时，除认证接口外一律返回 `401 setup_required`，前端必须先展示
+「初始化管理员账号」页面。
+
 ## 约定
 
 - 请求/响应均为 JSON（UTF-8），`Content-Type: application/json`。
 - 时间一律为 Unix 秒（整数）；日期为 `YYYY-MM-DD`（规则指定的时区）。
 - **统一信封**：成功 `{"ok": true, "data": ...}`；失败 `{"ok": false, "error": {"code": "...", "message": "..."}}`。
-- HTTP 状态码：200 成功；400 请求不合法；404 不存在；409 冲突（如正在运行）；500 内部错误。失败时也带信封。
+- HTTP 状态码：200 成功；400 请求不合法；401 未登录/需要初始化/凭据错误；403 公网访问被禁止；
+  404 不存在；409 冲突（如正在运行）；429 登录尝试过于频繁；500 内部错误。失败时也带信封。
 - 所有输入校验失败返回 400，`code = "bad_request"`，`message` 为可直接展示的中文。
 - Cookie、sk 等凭据**只在写入时出现**，任何读取接口都只返回脱敏值（`****` + 末 4 位，未设置则空串）。
+- 登录口令只以 `pbkdf2_sha256` 哈希保存，任何读取接口都不返回哈希或明文。
+
+## 认证与访问控制
+
+### 认证流程
+
+1. 前端启动时调用 `GET /api/auth/state`（无需登录）判断状态；
+2. `initialized = false`：展示初始化页，提交 `POST /api/auth/setup` 设置用户名、密码与
+   `deny_public`，成功后服务端返回 `Set-Cookie` 并自动登录；
+3. `initialized = true` 且 `authenticated = false`：展示登录页，提交
+   `POST /api/auth/login`，成功后返回 `Set-Cookie`；
+4. 之后所有请求自动携带 `sci_session` Cookie；`POST /api/auth/logout` 清除会话与 Cookie。
+
+- Cookie 属性：`HttpOnly; SameSite=Lax; Path=/; Max-Age=604800`（7 天）。会话保存在内存中，
+  进程重启后需要重新登录。
+- 口令哈希：`pbkdf2_sha256$<迭代次数>$<盐十六进制>$<摘要十六进制>`（PBKDF2-HMAC-SHA256，16 字节盐）。
+- 登录失败按客户端地址限速：15 分钟内连续失败 5 次后锁定 5 分钟，返回 429。
+- 修改/导入用户名或密码会吊销其他会话；初始化、导入新凭据会清空全部会话。
+
+### AuthState
+
+```json
+{
+  "initialized": true,
+  "authenticated": true,
+  "deny_public": true,
+  "client_lan": true,
+  "username": "admin"
+}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| initialized | bool | 是否已设置管理员用户名和密码 |
+| authenticated | bool | 当前请求是否携带有效会话 |
+| deny_public | bool | 是否开启「禁止公网访问」，首次部署默认 `true` |
+| client_lan | bool | 当前请求是否来自局域网/本机（见下） |
+| username | string | 仅 `authenticated = true` 时返回 |
+
+### 「禁止公网访问」判定
+
+- 默认开启（`deny_public = true`）。**未初始化时该开关不生效**，否则首次部署无法从公网打开
+  设置页完成初始化；初始化完成后立即生效。
+- 客户端地址取 TCP 对端地址；若对端是内网地址且请求带 `X-Real-IP`（由 nginx 覆盖设置），
+  则要求 `X-Real-IP` 也必须是内网地址，二者任一为公网即拒绝。无法解析也按公网处理。
+- 视为内网的地址：IPv4 回环、RFC1918 私网（10/8、172.16/12、192.168/16）、链路本地
+  （169.254/16）、运营商级 NAT（100.64/10）；IPv6 回环、ULA（fc00::/7）、链路本地（fe80::/10）
+  及 IPv4 映射地址。
+- 生效范围内所有接口（含 `/api/auth/state`）返回 `403 forbidden_public`；nginx 还会用
+  `auth_request` 直接拦截静态页面。前端据此展示「禁止公网访问」提示页。
+- 可在局域网访问时，通过 `PUT /api/settings` 关闭；`Settings.client_lan` 可用于提示公网用户
+  开启该开关会立即失去访问。
 
 ## 数据结构
 
@@ -132,6 +189,10 @@ Rattle 进程在 `127.0.0.1:8090` 提供 JSON API；nginx 把 `/api/` 反代到�
   "app_version_rev": "1198",
   "egress_base": "http://127.0.0.1:8080/egress",
   "log_keep": 500,
+  "username": "admin",
+  "has_password": true,
+  "deny_public": true,
+  "client_lan": true,
   "listen": "127.0.0.1:8090",
   "server_time": 1767501000,
   "config_version": 3,
@@ -139,12 +200,20 @@ Rattle 进程在 `127.0.0.1:8090` 提供 JSON API；nginx 把 `/api/` 反代到�
 }
 ```
 
-`GET` 返回全部；`PUT` 只接受前四个字段，其余只读。
+`GET` 返回全部；`PUT` 接受可写字段：`app_version`、`app_version_rev`（非空）、
+`egress_base` 或 `proxy_host`（非空）、`log_keep`（10..100000）、`username`（非空，≤64 字符）、
+`password`（省略或空串表示不修改；非空时最多 256 字节且不能全为空白）、`deny_public`（布尔）。
+`has_password`、`client_lan`、`listen`、`server_time`、`config_version`、`version` 只读。
+`PUT` 可只提交要修改的字段。
 
 ## 接口
 
 | 方法 | 路径 | 请求 | 响应 `data` |
 |---|---|---|---|
+| GET | `/api/auth/state` | — | `AuthState`（无需登录） |
+| POST | `/api/auth/setup` | `{"username","password","deny_public"?}` | `AuthState`，并 `Set-Cookie` |
+| POST | `/api/auth/login` | `{"username","password"}` | `AuthState`，并 `Set-Cookie` |
+| POST | `/api/auth/logout` | — | `{"logged_out": true}`，并清除 Cookie |
 | GET | `/api/kinds` | — | `Kind[]`（`{kind, label}`） |
 | GET | `/api/status` | — | `Status` |
 | GET | `/api/accounts` | — | `Account[]` |
@@ -162,6 +231,10 @@ Rattle 进程在 `127.0.0.1:8090` 提供 JSON API；nginx 把 `/api/` 反代到�
 | PUT | `/api/settings` | `Settings`（可写字段） | `Settings` |
 | GET | `/api/export?redact=1` | — | 完整配置 JSON（`redact=1` 时凭据脱敏） |
 | POST | `/api/import` | 配置 JSON | `{"imported": true}` |
+
+除 `/api/auth/*` 外，上表所有接口都需要有效会话；未初始化返回 `401 setup_required`，
+未登录返回 `401 unauthorized`。`/api/auth/state` 在「禁止公网访问」生效且客户端为公网时返回
+`403 forbidden_public`。
 
 ### Status
 
@@ -191,8 +264,13 @@ Rattle 进程在 `127.0.0.1:8090` 提供 JSON API；nginx 把 `/api/` 反代到�
 | code | 场景 |
 |---|---|
 | `bad_request` | JSON 不合法、字段校验失败、规则非法 |
+| `setup_required` | 尚未设置管理员用户名和密码（首次初始化） |
+| `unauthorized` | 未登录或会话已过期 |
+| `forbidden_public` | 已开启「禁止公网访问」且客户端来自公网 |
+| `invalid_credentials` | 登录用户名或密码错误 |
+| `too_many_attempts` | 登录失败次数过多，暂时锁定 |
 | `not_found` | 账号/运行记录不存在 |
-| `conflict` | 账号正在运行中，拒绝再次触发 |
+| `conflict` | 账号正在运行中，拒绝再次触发；或管理员账号已初始化却再次调用 setup |
 | `internal` | 其他错误 |
 
 ## 轮询建议
@@ -208,8 +286,8 @@ Rattle 进程在 `127.0.0.1:8090` 提供 JSON API；nginx 把 `/api/` 反代到�
 5. **AccountInput**：`name`、`enabled` 可省略（保持不变）；`cookie`/`sk` 空串或省略表示保持不变；`clear_sk: true` 优先于同次请求里的 `sk`。
 6. **更新 Cookie 后** `needs_relogin` 立即清除；`POST .../test` 与运行结果会再次判定并写回。
 7. **运行中的账号**：`POST .../run` 与 `DELETE` 均返回 409。删除账号后其历史 `Run` 保留（含 `account_name` 快照）。
-8. **导出/导入**：结构即 `config.json`（`version`、`accounts[]`、`rules.default`、`settings`）。导入整体替换配置；导入文件中形如 `****xxxx` 的脱敏 `cookie`/`sk` **不会覆盖**同 id 账号已有的真实值。
-9. **Settings**：`log_keep` 10..100000；`app_version`、`app_version_rev`、`proxy_host`（或 `egress_base`）非空；`listen`、`server_time`、`config_version`、`version` 只读。
+8. **导出/导入**：结构即 `config.json`（`version`、`accounts[]`、`rules.default`、`settings`）。导入整体替换配置；导入文件中形如 `****xxxx` 的脱敏 `cookie`/`sk` **不会覆盖**同 id 账号已有的真实值。`settings` 中包含 `auth_username`、`auth_password_hash`、`deny_public`；`redact=1` 时 `auth_password_hash` 为空串。导入时若 `auth_password_hash` 缺失或为空串，保留当前密码哈希；旧配置缺少认证字段时也保留当前认证设置。导入新凭据会清空全部登录会话。配置文件当前版本为 2。
+9. **Settings**：`log_keep` 10..100000；`app_version`、`app_version_rev`、`proxy_host`（或 `egress_base`）非空；`username` 非空；`has_password`、`client_lan`、`listen`、`server_time`、`config_version`、`version` 只读。
 10. **规则**：`weekly` 且 `weekdays` 全为 false 为非法；`daily` 忽略 `weekdays`。`Account.today.date` 与 `next_run_at` 均按**该账号生效的规则时区**计算。
 11. **其他状态码**：未知路径或方法 → 404；请求体 > 1 MiB → 413；不支持 `Transfer-Encoding` → 501。
 12. **`Status.next_run_at`**：没有启用的账号时为 `null`（省略）。

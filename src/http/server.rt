@@ -22,6 +22,8 @@ pub struct HttpRequest {
     pub query: Vec<(String, String)>,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// TCP 对端 IP（不含端口）；用于判断请求是否来自局域网/本机。
+    pub remote: String,
 }
 
 impl HttpRequest {
@@ -55,6 +57,8 @@ pub struct HttpResponse {
     pub status: u16,
     pub content_type: String,
     pub body: Vec<u8>,
+    /// 额外响应头（如 Set-Cookie），由连接处理函数写给客户端。
+    pub headers: Vec<(String, String)>,
 }
 
 impl HttpResponse {
@@ -64,6 +68,7 @@ impl HttpResponse {
             status,
             content_type: "application/json; charset=utf-8".to_string(),
             body: text.as_bytes().to_vec(),
+            headers: Vec::new(),
         }
     }
 
@@ -73,7 +78,14 @@ impl HttpResponse {
             status,
             content_type: "text/plain; charset=utf-8".to_string(),
             body: text.as_bytes().to_vec(),
+            headers: Vec::new(),
         }
+    }
+
+    #[unconfined]
+    pub fn with_header(mut self, name: &str, value: &str) -> HttpResponse {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
     }
 }
 
@@ -143,7 +155,11 @@ fn handle_connection<H: Handler + Drop>(mut stream: TcpStream, handler: Arc<H>) 
     stream.set_read_timeout(Some(Duration::from_secs(15))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(15))).ok();
 
-    let request = match read_request(&mut stream) {
+    let remote = match stream.peer_addr() {
+        Ok(addr) => addr.ip().to_string(),
+        Err(_) => String::new(),
+    };
+    let mut request = match read_request(&mut stream) {
         Ok(r) => r,
         Err((status, message)) => {
             let _ = write_simple(&stream, status, &message);
@@ -151,13 +167,18 @@ fn handle_connection<H: Handler + Drop>(mut stream: TcpStream, handler: Arc<H>) 
             return;
         }
     };
+    request.remote = remote;
     let response = handler.handle(&request);
-    let head = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+    let mut head = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n",
         status_reason(response.status),
         response.content_type,
         response.body.len()
     );
+    for (name, value) in &response.headers {
+        head.push_str(&format!("{}: {}\r\n", name, value));
+    }
+    head.push_str("Connection: close\r\n\r\n");
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(&response.body);
     let _ = stream.flush();
@@ -231,7 +252,7 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, ReadError> {
     body.truncate(content_length);
 
     let (path, query) = split_target(target);
-    Ok(HttpRequest { method: method.to_string(), path, query, headers, body })
+    Ok(HttpRequest { method: method.to_string(), path, query, headers, body, remote: String::new() })
 }
 
 /// `path?query` → (路径, 解码后的查询参数)。
@@ -321,10 +342,13 @@ fn status_reason(status: u16) -> String {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",

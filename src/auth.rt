@@ -1,0 +1,415 @@
+//! 管理界面认证：口令哈希（PBKDF2-HMAC-SHA256）、会话令牌、访问来源判断与登录限速。
+//!
+//! - 口令只保存哈希（`pbkdf2_sha256$迭代次数$盐$摘要`），不保存明文；
+//! - 会话令牌放在内存里，客户端用 `HttpOnly; SameSite=Lax` Cookie 携带；
+//! - 「禁止公网访问」按客户端 IP 判断：仅本机、RFC1918 私网、链路本地与运营商级 NAT 地址放行；
+//!   当前置 nginx（同机/同容器，TCP 对端为本机）时，再取它设置的 `X-Real-IP` 作为真实客户端地址；
+//!   只有对端也是内网地址时才信任 `X-Real-IP`，避免直连本进程伪造该头绕过限制。
+
+use crate::crypto::{hex, sha256};
+use crate::http::server::HttpRequest;
+use crate::util::rand;
+use std::net::IpAddr;
+
+pub const SESSION_COOKIE: &str = "sci_session";
+pub const SESSION_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+pub const PBKDF2_ITERATIONS: i64 = 100_000;
+pub const MAX_LOGIN_ATTEMPTS: i64 = 5;
+pub const LOGIN_LOCK_SECS: i64 = 300;
+const LOGIN_FAILURE_MEMORY_SECS: i64 = 15 * 60;
+
+#[derive(Debug, Clone, PartialEq, Eq, Drop)]
+pub struct Session {
+    pub token: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Drop)]
+pub struct LoginFailure {
+    pub key: String,
+    pub attempts: i64,
+    pub locked_until: i64,
+    pub last_failed_at: i64,
+}
+
+/// HMAC-SHA256（RFC 2104）。仅内部用于口令派生。
+#[unconfined]
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha256::sha256(key);
+        let mut i = 0usize;
+        while i < 32 {
+            k[i] = hashed[i];
+            i += 1;
+        }
+    } else {
+        let mut i = 0usize;
+        while i < key.len() {
+            k[i] = key[i];
+            i += 1;
+        }
+    }
+    let mut inner: Vec<u8> = Vec::with_capacity(64 + message.len());
+    let mut outer: Vec<u8> = Vec::with_capacity(64 + 32);
+    let mut i = 0usize;
+    while i < 64 {
+        inner.push(k[i] ^ 0x36);
+        outer.push(k[i] ^ 0x5c);
+        i += 1;
+    }
+    inner.extend_from_slice(message);
+    let inner_hash = sha256::sha256(&inner);
+    outer.extend_from_slice(&inner_hash);
+    sha256::sha256(&outer)
+}
+
+/// PBKDF2-HMAC-SHA256（dkLen = 32，单块）。
+#[unconfined]
+fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: i64) -> [u8; 32] {
+    let mut block: Vec<u8> = Vec::with_capacity(salt.len() + 4);
+    block.extend_from_slice(salt);
+    block.extend_from_slice(&[0, 0, 0, 1]);
+    let mut u = hmac_sha256(password, &block);
+    let mut out = u;
+    let mut i = 1i64;
+    while i < iterations {
+        u = hmac_sha256(password, &u);
+        let mut j = 0usize;
+        while j < 32 {
+            out[j] ^= u[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// 新口令的存储文本。
+#[unconfined]
+pub fn hash_password(password: &str) -> String {
+    let salt = rand::random_bytes(16);
+    let digest = pbkdf2_sha256(password.as_bytes(), &salt, PBKDF2_ITERATIONS);
+    format!(
+        "pbkdf2_sha256${}${}${}",
+        PBKDF2_ITERATIONS,
+        hex::encode_lower(&salt),
+        hex::encode_lower(&digest)
+    )
+}
+
+/// 校验口令；存储文本非法时返回 false（绝不 panic）。
+#[unconfined]
+pub fn verify_password(password: &str, stored: &str) -> bool {
+    let (iterations, salt, expected) = match parse_hash(stored) {
+        Some(parts) => parts,
+        None => return false,
+    };
+    let digest = pbkdf2_sha256(password.as_bytes(), &salt, iterations);
+    constant_time_eq(&hex::encode_lower(&digest), &expected)
+}
+
+/// `pbkdf2_sha256$迭代次数$盐$摘要` 的结构检查；不合法返回 None。
+#[unconfined]
+fn parse_hash(stored: &str) -> Option<(i64, Vec<u8>, String)> {
+    let parts: Vec<&str> = stored.split('$').collect();
+    if parts.len() != 4 || parts[0] != "pbkdf2_sha256" {
+        return None;
+    }
+    let iterations = match parts[1].parse::<i64>() {
+        Ok(n) if n >= 1_000 && n <= 1_000_000 => n,
+        _ => return None,
+    };
+    let salt = match hex::decode(parts[2]) {
+        Some(v) => v,
+        None => return None,
+    };
+    if salt.len() < 8 {
+        return None;
+    }
+    let expected = parts[3];
+    if expected.len() != 64 || hex::decode(expected).is_none() {
+        return None;
+    }
+    Some((iterations, salt, expected.to_string()))
+}
+
+/// 口令哈希是否可以解析（用于配置校验）。
+#[unconfined]
+pub fn hash_is_wellformed(stored: &str) -> bool {
+    match parse_hash(stored) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// 长度无关的常量时间比较（用于口令摘要与用户名）。
+#[unconfined]
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut diff: u8 = 0;
+    let n = if ab.len() > bb.len() { ab.len() } else { bb.len() };
+    let mut i = 0usize;
+    while i < n {
+        let x = if i < ab.len() { ab[i] } else { 0 };
+        let y = if i < bb.len() { bb[i] } else { 0 };
+        diff |= x ^ y;
+        i += 1;
+    }
+    diff == 0 && ab.len() == bb.len()
+}
+
+#[unconfined]
+pub fn validate_username(username: &str) -> Result<(), String> {
+    if username.is_empty() {
+        return Err("用户名不能为空".to_string());
+    }
+    if username.chars().count() > 64 {
+        return Err("用户名最多 64 个字符".to_string());
+    }
+    let mut chars = username.chars();
+    while let Some(c) = chars.next() {
+        if c.is_control() {
+            return Err("用户名不能包含控制字符".to_string());
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+pub fn validate_password(password: &str) -> Result<(), String> {
+    if password.is_empty() {
+        return Err("密码不能为空".to_string());
+    }
+    if password.len() > 256 {
+        return Err("密码最多 256 字节".to_string());
+    }
+    let mut has_non_space = false;
+    let mut chars = password.chars();
+    while let Some(c) = chars.next() {
+        if !c.is_whitespace() {
+            has_non_space = true;
+        }
+    }
+    if !has_non_space {
+        return Err("密码不能全为空白".to_string());
+    }
+    Ok(())
+}
+
+#[unconfined]
+pub fn new_session_token() -> String {
+    hex::encode_lower(&rand::random_bytes(32))
+}
+
+#[unconfined]
+pub fn session_cookie(token: &str) -> String {
+    format!(
+        "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+        SESSION_COOKIE, token, SESSION_TTL_SECS
+    )
+}
+
+#[unconfined]
+pub fn clear_cookie() -> String {
+    format!("{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0", SESSION_COOKIE)
+}
+
+/// 从 `Cookie` 请求头取出会话令牌。
+#[unconfined]
+pub fn session_token(req: &HttpRequest) -> Option<String> {
+    let header = req.header("cookie")?;
+    for part in header.split(';') {
+        let piece = part.trim();
+        if let Some(eq) = piece.find('=') {
+            if piece[..eq].trim() == SESSION_COOKIE {
+                let value = piece[eq + 1..].trim();
+                if value.is_empty() {
+                    return None;
+                }
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 清理过期记录，返回该客户端仍需等待的秒数（0 表示未锁定）。
+#[unconfined]
+pub fn login_lock_remaining(failures: &mut Vec<LoginFailure>, key: &str, now: i64) -> i64 {
+    let mut i = 0usize;
+    while i < failures.len() {
+        let stale = failures[i].last_failed_at.saturating_add(LOGIN_FAILURE_MEMORY_SECS) <= now
+            && failures[i].locked_until <= now;
+        if stale {
+            failures.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    for f in failures.iter() {
+        if f.key == key && f.locked_until > now {
+            return f.locked_until.saturating_sub(now);
+        }
+    }
+    0
+}
+
+#[unconfined]
+pub fn record_login_failure(failures: &mut Vec<LoginFailure>, key: &str, now: i64) -> i64 {
+    let mut i = 0usize;
+    while i < failures.len() {
+        if failures[i].key == key {
+            let attempts = failures[i].attempts.saturating_add(1);
+            failures[i].last_failed_at = now;
+            if attempts >= MAX_LOGIN_ATTEMPTS {
+                failures[i].attempts = 0;
+                failures[i].locked_until = now.saturating_add(LOGIN_LOCK_SECS);
+                return LOGIN_LOCK_SECS;
+            }
+            failures[i].attempts = attempts;
+            return 0;
+        }
+        i += 1;
+    }
+    failures.push(LoginFailure {
+        key: key.to_string(),
+        attempts: 1,
+        locked_until: 0,
+        last_failed_at: now,
+    });
+    0
+}
+
+#[unconfined]
+pub fn clear_login_failures(failures: &mut Vec<LoginFailure>, key: &str) {
+    let mut kept: Vec<LoginFailure> = Vec::with_capacity(failures.len());
+    for f in failures.iter() {
+        if f.key != key {
+            kept.push(f.clone());
+        }
+    }
+    *failures = kept;
+}
+
+/// 清理过期会话并判断令牌是否有效。
+#[unconfined]
+pub fn session_valid(sessions: &mut Vec<Session>, token: &str, now: i64) -> bool {
+    let mut i = 0usize;
+    while i < sessions.len() {
+        if sessions[i].expires_at <= now {
+            sessions.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    let mut valid = false;
+    for s in sessions.iter() {
+        if constant_time_eq(&s.token, token) {
+            valid = true;
+        }
+    }
+    valid
+}
+
+#[unconfined]
+pub fn create_session(sessions: &mut Vec<Session>, now: i64) -> String {
+    let mut i = 0usize;
+    while i < sessions.len() {
+        if sessions[i].expires_at <= now {
+            sessions.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    let token = new_session_token();
+    sessions.push(Session { token: token.clone(), expires_at: now.saturating_add(SESSION_TTL_SECS) });
+    token
+}
+
+/// 删除指定令牌对应的会话。
+#[unconfined]
+pub fn revoke_session(sessions: &mut Vec<Session>, token: &str) {
+    let mut kept: Vec<Session> = Vec::with_capacity(sessions.len());
+    for s in sessions.iter() {
+        if !constant_time_eq(&s.token, token) {
+            kept.push(s.clone());
+        }
+    }
+    *sessions = kept;
+}
+
+/// 只保留指定令牌（口令变更时踢掉其他已登录会话）。
+#[unconfined]
+pub fn revoke_other_sessions(sessions: &mut Vec<Session>, keep_token: &str) {
+    let mut kept: Vec<Session> = Vec::with_capacity(sessions.len());
+    for s in sessions.iter() {
+        if constant_time_eq(&s.token, keep_token) {
+            kept.push(s.clone());
+        }
+    }
+    *sessions = kept;
+}
+
+#[unconfined]
+fn parse_ip(text: &str) -> Option<IpAddr> {
+    match text.trim().parse::<IpAddr>() {
+        Ok(ip) => Some(ip),
+        Err(_) => None,
+    }
+}
+
+/// 判断 IP 是否属于局域网/本机（loopback、RFC1918、链路本地、IPv6 ULA、100.64.0.0/10）。
+#[unconfined]
+pub fn is_lan_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback() || v4.is_private() || v4.is_link_local() {
+                return true;
+            }
+            let o = v4.octets();
+            o[0] == 100 && (o[1] & 0xc0) == 64
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    }
+}
+
+/// 当前请求是否来自局域网/本机。
+///
+/// - TCP 对端必须属于内网（nginx 同机时为 127.0.0.1，本进程直连时即客户端地址）；
+/// - 若带 `X-Real-IP`（由 nginx 覆盖写入），它也必须属于内网；无法解析则视为公网。
+#[unconfined]
+pub fn is_lan_client(req: &HttpRequest) -> bool {
+    let peer = match parse_ip(&req.remote) {
+        Some(ip) => ip,
+        None => return false,
+    };
+    if !is_lan_ip(peer) {
+        return false;
+    }
+    match req.header("x-real-ip") {
+        Some(value) => match parse_ip(value) {
+            Some(ip) => is_lan_ip(ip),
+            None => false,
+        },
+        None => true,
+    }
+}
+
+/// 登录限速使用的客户端标识。
+#[unconfined]
+pub fn client_key(req: &HttpRequest) -> String {
+    let peer = match parse_ip(&req.remote) {
+        Some(ip) => ip,
+        None => return "unknown".to_string(),
+    };
+    if peer.is_loopback() {
+        if let Some(value) = req.header("x-real-ip") {
+            if let Some(ip) = parse_ip(value) {
+                return ip.to_string();
+            }
+        }
+    }
+    peer.to_string()
+}

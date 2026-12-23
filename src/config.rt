@@ -4,8 +4,9 @@ use crate::json::{self, Json};
 use crate::schedule::{self, Mode, Rule};
 use crate::sites;
 use crate::time;
+use crate::auth;
 
-pub const CONFIG_VERSION: i64 = 1;
+pub const CONFIG_VERSION: i64 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Drop)]
 pub struct Account {
@@ -34,6 +35,12 @@ pub struct Settings {
     pub app_version_rev: String,
     /// 运行记录保留条数。
     pub log_keep: i64,
+    /// 管理界面登录用户名（与密码哈希同时为空表示尚未初始化）。
+    pub auth_username: String,
+    /// 管理界面口令哈希：`pbkdf2_sha256$迭代次数$盐$摘要`。
+    pub auth_password_hash: String,
+    /// 禁止从公网访问管理界面；默认开启。
+    pub deny_public: bool,
 }
 
 impl Settings {
@@ -45,7 +52,16 @@ impl Settings {
             app_version: crate::smzdm::APP_VERSION.to_string(),
             app_version_rev: crate::smzdm::APP_VERSION_REV.to_string(),
             log_keep: 500,
+            auth_username: String::new(),
+            auth_password_hash: String::new(),
+            deny_public: true,
         }
+    }
+
+    /// 是否已设置登录用户名与密码。
+    #[unconfined]
+    pub fn auth_initialized(&self) -> bool {
+        !self.auth_username.is_empty() && !self.auth_password_hash.is_empty()
     }
 }
 
@@ -130,6 +146,17 @@ impl Config {
         if self.settings.log_keep < 10 || self.settings.log_keep > 100_000 {
             return Err("记录保留条数须在 10..100000 之间".to_string());
         }
+        let has_user = !self.settings.auth_username.is_empty();
+        let has_password = !self.settings.auth_password_hash.is_empty();
+        if has_user != has_password {
+            return Err("登录用户名与密码必须同时设置".to_string());
+        }
+        if has_user {
+            auth::validate_username(&self.settings.auth_username)?;
+            if !auth::hash_is_wellformed(&self.settings.auth_password_hash) {
+                return Err("登录密码哈希格式不合法".to_string());
+            }
+        }
         Ok(())
     }
 
@@ -163,6 +190,9 @@ impl Config {
         s.set("app_version", Json::Str(self.settings.app_version.clone()));
         s.set("app_version_rev", Json::Str(self.settings.app_version_rev.clone()));
         s.set("log_keep", Json::Int(self.settings.log_keep));
+        s.set("auth_username", Json::Str(self.settings.auth_username.clone()));
+        s.set("auth_password_hash", Json::Str(self.settings.auth_password_hash.clone()));
+        s.set("deny_public", Json::Bool(self.settings.deny_public));
         root.set("settings", s);
         root
     }
@@ -171,6 +201,9 @@ impl Config {
     pub fn from_json(v: &Json) -> Result<Config, String> {
         let mut config = Config::default_config();
         config.version = v.get("version").and_then(|x| x.as_i64()).unwrap_or(CONFIG_VERSION);
+        if config.version < CONFIG_VERSION {
+            config.version = CONFIG_VERSION;
+        }
         config.default_rule = match v.get("rules").and_then(|r| r.get("default")) {
             Some(r) => rule_from_json(r)?,
             None => Rule::daily_default(),
@@ -208,6 +241,17 @@ impl Config {
                     .unwrap_or(&d.app_version_rev)
                     .to_string(),
                 log_keep: s.get("log_keep").and_then(|x| x.as_i64()).unwrap_or(d.log_keep),
+                auth_username: s
+                    .get("auth_username")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(&d.auth_username)
+                    .to_string(),
+                auth_password_hash: s
+                    .get("auth_password_hash")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(&d.auth_password_hash)
+                    .to_string(),
+                deny_public: s.get("deny_public").and_then(|x| x.as_bool()).unwrap_or(d.deny_public),
             };
         }
         let mut i = 0usize;

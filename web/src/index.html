@@ -20,7 +20,7 @@
   </script>
   <link rel="stylesheet" href="style.css">
 </head>
-<body>
+<body class="auth-mode">
   <header class="topbar">
     <div class="topbar-inner">
       <a class="brand" href="#/overview">
@@ -35,6 +35,8 @@
         <a href="#/settings" data-route="settings">设置</a>
       </nav>
       <div class="topbar-actions">
+        <span class="auth-user hidden" id="auth-user"></span>
+        <button class="btn btn-ghost btn-sm hidden" id="logout-btn" type="button" title="退出登录">退出</button>
         <button class="icon-btn" id="theme-toggle" type="button" title="切换深色/浅色" aria-label="切换深色或浅色主题"></button>
         <button class="icon-btn nav-toggle" id="nav-toggle" type="button" title="菜单" aria-label="展开菜单" aria-expanded="false" aria-controls="nav">
           <span class="hamburger" aria-hidden="true"></span>
