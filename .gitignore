@@ -2,6 +2,11 @@
 /bazel-*
 /MODULE.bazel.lock
 /user.bazelrc
+# Bazel 在工作区根目录生成的便捷符号链接
+/bin
+/out
+/simple-check-in
+/testlogs
 
 # 依赖与构建产物
 node_modules/
